@@ -58,6 +58,8 @@ ezcsqc_weapon_state_t ws_server[UPDATE_BACKUP];
 ezcsqc_weapon_state_t ws_predicted;
 ezcsqc_weapon_state_t ws_saved[UPDATE_BACKUP];
 static ezcsqc_weapon_state_t ws_presented;
+static ezcsqc_weapon_state_t ws_authoritative;
+static int weapon_info_sequence;
 
 /*
  * EZCSQC entities are not normal packet entities. mvdsv sends a compact stream
@@ -188,6 +190,8 @@ void CL_EZCSQC_InitializeEntities(void)
 	memset(&ws_predicted, 0, sizeof(ws_predicted));
 	memset(ws_saved, 0, sizeof(ws_saved));
 	memset(&ws_presented, 0, sizeof(ws_presented));
+	memset(&ws_authoritative, 0, sizeof(ws_authoritative));
+	weapon_info_sequence = -1;
 	memset(wpredict_definitions, 0, sizeof(wpredict_definitions));
 
 	setup_ready = false;
@@ -860,14 +864,34 @@ static qbool CL_EZCSQC_RemoveMatchedLocalProjectile(ezcsqc_entity_t *server)
 		VectorCopy(best_origin, local_origin);
 		VectorSubtract(server_origin, local_origin, diff);
 		if (local->projectile_ended) {
-			// Consume exactly one prediction, retaining authority invisibly until removal.
-			CL_EZCSQC_EndProjectileVisual(server);
+			vec3_t trace_end, phase_delta;
+			float speed_squared = DotProduct(server->s_velocity, server->s_velocity);
+			double trace_time = max(cl.servertime - server->s_time, 0);
+			qbool blocked;
+
+			/*
+			 * A completed prediction may have hit geometry from an incorrect
+			 * local origin. Only suppress authority if its own trajectory also
+			 * reaches solid; a matching direction alone does not confirm a hit.
+			 * Authority can still be behind an already predicted impact. Check
+			 * its path through the local flight phase as well, so a delayed
+			 * pre-impact update cannot resurrect a correctly completed shot.
+			 */
+			if (speed_squared > 1) {
+				VectorSubtract(local_origin, server->s_origin, phase_delta);
+				trace_time = max(trace_time, DotProduct(phase_delta, server->s_velocity) / speed_squared);
+			}
+			VectorMA(server->s_origin, trace_time + 0.02f, server->s_velocity, trace_end);
+			blocked = CL_EZCSQC_ProjectileTraceBlocked(server->s_origin, trace_end);
+			if (blocked) {
+				CL_EZCSQC_EndProjectileVisual(server);
+			}
 			CL_EZCSQC_Ent_Remove(local);
 			if (cl_ezcsqc_debug.integer > 2) {
-				Com_Printf("EZCSQC completed projectile matched server=%d phase=%.1f perp=%.1f\n",
-					server->entnum, parallel, perpendicular);
+				Com_Printf("EZCSQC completed projectile matched server=%d phase=%.1f perp=%.1f blocked=%d\n",
+					server->entnum, parallel, perpendicular, blocked);
 			}
-			return true;
+			return blocked;
 		}
 
 		if (cl_ezcsqc_debug.integer > 2) {
@@ -2102,22 +2126,25 @@ static qbool WeaponPred_Predraw(ezcsqc_entity_t *self)
 static void EntUpdate_WeaponInfo(ezcsqc_entity_t *self, qbool is_new)
 {
 	int sendflags = MSG_ReadByte();
-	ezcsqc_weapon_state_t *ws_current = &ws_server[cl.validsequence & UPDATE_MASK];
+	ezcsqc_weapon_state_t *ws_current = &ws_server[cls.netchan.incoming_sequence & UPDATE_MASK];
 	qbool was_viewweapon = (ezcsqc.weapon_prediction && viewweapon == self);
 	qbool completes_playable_transition;
 	qbool generation_changed = false;
 
 	WeaponPred_UpdatePlayableTransition();
 	completes_playable_transition = playable_weapon_update_pending &&
+		cl.validsequence == cls.netchan.incoming_sequence &&
 		cl.validsequence >= playable_transition_sequence;
 
 	/*
 	 * mvdsv writes CSQC entities after packetentities, so CL_ParsePacketEntities()
-	 * has already advanced cl.validsequence for this server frame. Store the
-	 * server-authored weapon state at that same frame index and delta it from
-	 * the previous valid frame.
+	 * normally advances cl.validsequence for this server frame. Use the packet
+	 * sequence even when its entity delta was rejected, so a weapon update
+	 * cannot overwrite the preceding valid frame's baseline. Delta from the
+	 * latest weapon update: a valid entity frame need not contain weapon info
+	 * when the server deferred its CSQC tail. Its ring slot may be much older.
 	 */
-	*ws_current = ws_server[cl.oldvalidsequence & UPDATE_MASK];
+	*ws_current = ws_authoritative;
 
 	if (sendflags & WEAPONINFO_INDEX) {
 		int encoded_weapon_index;
@@ -2172,6 +2199,8 @@ static void EntUpdate_WeaponInfo(ezcsqc_entity_t *self, qbool is_new)
 	if (completes_playable_transition) {
 		playable_weapon_update_pending = false;
 	}
+	ws_authoritative = *ws_current;
+	weapon_info_sequence = cls.netchan.incoming_sequence;
 
 	/*
 	 * Do this for every weapon-info update, not only newly allocated EZCSQC
@@ -2421,13 +2450,18 @@ void CL_EZCSQC_ParseSetup(void)
 	CL_SendClientCommand(true, "ezcsqc_ready 2");
 }
 
+static qbool CL_EZCSQC_HasCurrentWeaponState(void)
+{
+	return cl.validsequence > 0 && weapon_info_sequence == cl.validsequence;
+}
+
 static qbool CL_EZCSQC_CanPredictWeaponEffects(void)
 {
 	player_state_t *ps;
 	ezcsqc_weapon_state_t *ws;
 
-	// Without a confirmed frame, there is no local prediction state to compare against.
-	if (cl.validsequence <= 0) {
+	// Missing weapon updates leave no current baseline for effects or echo suppression.
+	if (!CL_EZCSQC_HasCurrentWeaponState()) {
 		return false;
 	}
 	WeaponPred_UpdatePlayableTransition();
@@ -2558,6 +2592,10 @@ qbool CL_EZCSQC_UpdateViewWeapon(int *modelindex, int *weaponframe)
 
 	if (!ezcsqc.weapon_prediction) {
 		CL_EZCSQC_DebugViewWeaponSkip("no weapon prediction entity");
+		return false;
+	}
+	if (!CL_EZCSQC_HasCurrentWeaponState()) {
+		CL_EZCSQC_DebugViewWeaponSkip("waiting for current weapon state");
 		return false;
 	}
 	if (playable_weapon_update_pending) {
