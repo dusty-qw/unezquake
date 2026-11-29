@@ -153,7 +153,7 @@ jobs:
       if: matrix.os == 'macos-latest'
 
     - name: Check out code
-      uses: actions/checkout@v4
+      uses: actions/checkout@v5
       with:
         submodules: true
         # To get correct revision which is needed by server to detect certain client bugs
@@ -246,7 +246,7 @@ jobs:
       run: tar -cf ezquakesv.tar ezquakesv
 
     - name: Archive build
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v6
       with:
         name: ${{ matrix.product }}-${{ matrix.platform }}
         path: build-${{ matrix.configurePreset }}/Release/${{ matrix.artifact }}
@@ -261,16 +261,16 @@ jobs:
 
     steps:
     - name: Check out code
-      uses: actions/checkout@v4
+      uses: actions/checkout@v5
 
     - name: Download ARM64 Build
-      uses: actions/download-artifact@v4
+      uses: actions/download-artifact@v7
       with:
         name: unezQuake-macOS-arm64
         path: artifacts/arm64
 
     - name: Download Intel Build
-      uses: actions/download-artifact@v4
+      uses: actions/download-artifact@v7
       with:
         name: unezQuake-macOS-x64
         path: artifacts/x64
@@ -286,14 +286,14 @@ jobs:
         zip -r unezQuake-macOS-universal.zip unezQuake.app
 
     - name: Delete macOS arch specific builds
-      uses: geekyeggo/delete-artifact@v5
+      uses: geekyeggo/delete-artifact@v6
       with:
         name: |
           unezQuake-macOS-arm64
           unezQuake-macOS-x64
 
     - name: Upload Build Artifact
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v6
       with:
         name: unezQuake-macOS-universal
         path: unezQuake-macOS-universal.zip
@@ -305,20 +305,20 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Download client artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           path: artifacts
           pattern: '!ezquakesv-*'
 
       - name: Download server artifacts for GitHub Release
         if: github.event_name == 'release'
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           path: server-artifacts
           pattern: 'ezquakesv-*'
 
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           path: unezquake
           submodules: true
@@ -395,7 +395,7 @@ jobs:
         if: github.event_name == 'release'
 
       - name: Attach artifacts to GitHub release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           files: ${{ env.GITHUB_ARTIFACTS }}/*
         env:
