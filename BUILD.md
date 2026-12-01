@@ -2,6 +2,12 @@
 
 ## Introduction
 
+For builds without Git history, download the `unezquake-source-<version>.tar.gz`
+asset attached to a [unezQuake release](https://github.com/dusty-qw/unezquake/releases).
+It includes `src/qwprot` and a generated `version.json` with the revision used
+by servers to enable client features. GitHub's automatic **Source code (zip)**
+and **Source code (tar.gz)** downloads do not include these generated files.
+
 To provide a consistent build on Windows, Linux, macOS and BSD across various compilers,
 dynamic and static linking, all described in one single file, [CMake][cmake] is used, with
 the help of [vcpkg][vcpkg] to support static linking.
@@ -274,6 +280,16 @@ If you don't intend to build ezQuake again and want to reclaim some space, you c
   * `c:\Users\$UserName\AppData\Local\vcpkg`
 
 ## Developer Tidbits
+
+### Generating a source release
+
+From a checkout with full Git history, run `dist/gen-release.sh`. It initializes
+the submodules and writes `unezquake-source-<version>.tar.gz` in the repository
+root, containing the committed sources, `src/qwprot`, and generated version
+metadata. Source changes must be committed before generating the archive.
+
+The GitHub Actions workflow generates and attaches this archive when a release
+is published, using the same release packaging flow as ezQuake.
 
 ### Adding new files to the project
 
