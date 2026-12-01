@@ -789,7 +789,7 @@ void CL_CheckForResend (void)
 		return;
 
 	t1 = Sys_DoubleTime();
-	if (!NET_StringToAdr(cls.servername, &cls.server_adr)) 
+	if (!NET_StringToGameAdr(cls.servername, &cls.server_adr))
 	{
 		Com_Printf("Bad server address\n");
 		connect_time = 0;
