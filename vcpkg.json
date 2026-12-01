@@ -27,8 +27,9 @@
       ]
     },
     "speex": {
-      "description": "Enable Speex voice chat support",
+      "description": "Enable voice chat with Opus and Speex support",
       "dependencies": [
+        { "name": "opus", "default-features": false },
         { "name": "speex", "default-features": false },
         { "name": "speexdsp", "default-features": false }
       ]

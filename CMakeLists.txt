@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.22)
 
 option(EZQUAKE_SERVER_ONLY "Build the standalone dedicated server" OFF)
-option(ENABLE_SPEEX "Enable Speex voice chat support" OFF)
+option(ENABLE_SPEEX "Enable voice chat with Opus and Speex support" OFF)
 option(ENABLE_DISCORD "Enable Discord Rich Presence support" ON)
 
 if(EZQUAKE_SERVER_ONLY)
@@ -372,6 +372,8 @@ check_dependency(PNG      "libpng"     "PNG"                "PNG::PNG"          
 check_dependency(SDL2     "sdl2"       "SDL2"               "SDL2::SDL2-static"            REQUIRED)
 check_dependency(SndFile  "sndfile"    "SndFile"            "SndFile::sndfile"             REQUIRED)
 if(ENABLE_SPEEX)
+    # Voice chat sends with Opus and also supports Speex from older clients.
+    check_dependency(Opus     "opus"     "Opus"     "Opus::opus"     REQUIRED CONFIG)
     check_dependency(Speex    "speex"    "Speex"    "SPEEX::SPEEX"    REQUIRED)
     check_dependency(SpeexDSP "speexdsp" "SpeexDSP" "SPEEX::SPEEXDSP" REQUIRED)
 endif()
@@ -1085,6 +1087,7 @@ target_link_libraries(unezquake PRIVATE
 
         $<$<BOOL:${ENABLE_SPEEX}>:Dep::Speex>
         $<$<BOOL:${ENABLE_SPEEX}>:Dep::SpeexDSP>
+        $<$<BOOL:${ENABLE_SPEEX}>:Dep::Opus>
 
         OpenGL::GL
         Threads::Threads
