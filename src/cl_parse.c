@@ -54,6 +54,7 @@ $Id: cl_parse.c,v 1.135 2007-10-28 19:56:44 qqshka Exp $
 #include "central.h"
 #include <stdio.h>
 #include "r_part_script.h"
+#include "cl_tent.h"
 
 int CL_LoginImageId(const char* name);
 
@@ -83,6 +84,15 @@ static qbool CL_ServerSupportsEZCSQC(void)
 	return false;
 #endif
 }
+
+#if defined(FTE_PEXT_CSQC) && defined(MVD_PEXT1_EZCSQC)
+static qbool CL_ServerUsesEZCSQCSetup(void)
+{
+	// The negotiated wire format must not change with a runtime cvar.
+	return (cls.fteprotocolextensions & FTE_PEXT_CSQC) &&
+		(cls.mvdprotocolextensions1 & MVD_PEXT1_EZCSQC);
+}
+#endif
 
 char *svc_strings[] = {
 	"svc_bad",
@@ -4302,6 +4312,19 @@ static void CL_RotateCmd(usercmd_t* cmd, float yaw_delta)
 	cmd->forwardmove = result[1];
 }
 
+// svc_fte_precache: a model, sound or particle effect precached after the map started.
+static void CL_ParseFTEPrecache(void)
+{
+	int code = (unsigned short)MSG_ReadShort();
+	const char *name = MSG_ReadString();
+	int type = code & FTEPC_TYPE;
+	int index = code & ~FTEPC_TYPE;
+
+	if (type == FTEPC_PARTICLE) {
+		CL_SetServerParticleEffect(index, name);
+	}
+}
+
 void CL_ParseServerMessage (void) 
 {
 	int cmd, i, j = 0;
@@ -4354,10 +4377,12 @@ void CL_ParseServerMessage (void)
 		else if (cmd == svc_fte_csqcentities)
 			SHOWNET("svc_fte_csqcentities")
 #endif
-#ifdef MVD_PEXT1_EZCSQC
-		else if (cmd == svc_ezcsqc_setup)
+#if defined(FTE_PEXT_CSQC) && defined(MVD_PEXT1_EZCSQC)
+		else if (cmd == svc_ezcsqc_setup && CL_ServerUsesEZCSQCSetup())
 			SHOWNET("svc_ezcsqc_setup")
 #endif
+		else if (cmd == svc_fte_precache)
+			SHOWNET("svc_fte_precache")
 		else if (cmd == svc_fte_updateentities) {
 			SHOWNET("svc_fte_updateentities");
 		}
@@ -4627,6 +4652,44 @@ void CL_ParseServerMessage (void)
 					CL_ParseTEnt();
 					break;
 				}
+			// FTE servers send these without negotiation.
+			case svc_fte_precache:
+				{
+#if defined(FTE_PEXT_CSQC) && defined(MVD_PEXT1_EZCSQC)
+					// Opcode 77 carries setup when native EZCSQC is negotiated.
+					if (CL_ServerUsesEZCSQCSetup()) {
+						CL_EZCSQC_ParseSetup();
+						break;
+					}
+#endif
+					CL_ParseFTEPrecache();
+					break;
+				}
+			case svc_fte_effect:
+				{
+					CL_ParseEffect(false);
+					break;
+				}
+			case svc_fte_effect2:
+				{
+					CL_ParseEffect(true);
+					break;
+				}
+			case svc_fte_trailparticles:
+				{
+					CL_ParseTrailParticles();
+					break;
+				}
+			case svc_fte_pointparticles:
+				{
+					CL_ParsePointParticles(false);
+					break;
+				}
+			case svc_fte_pointparticles1:
+				{
+					CL_ParsePointParticles(true);
+					break;
+				}
 			case svc_killedmonster:
 				{
 					cl.stats[STAT_MONSTERS]++;
@@ -4809,18 +4872,6 @@ void CL_ParseServerMessage (void)
 					}
 					else {
 						Host_Error("CL_ParseServerMessage: svc_fte_csqcentities without native EZCSQC support");
-					}
-					break;
-				}
-#endif
-#ifdef MVD_PEXT1_EZCSQC
-			case svc_ezcsqc_setup:
-				{
-					if ((cls.fteprotocolextensions & FTE_PEXT_CSQC) && CL_ServerSupportsEZCSQC()) {
-						CL_EZCSQC_ParseSetup();
-					}
-					else {
-						Host_Error("CL_ParseServerMessage: svc_ezcsqc_setup without native EZCSQC support");
 					}
 					break;
 				}

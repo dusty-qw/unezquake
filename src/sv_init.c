@@ -52,6 +52,7 @@ int	fofs_client_nextthink;
 int	fofs_client_thinkindex;
 int	fofs_client_ping;
 int fofs_client_predflags;
+int fofs_alpha;
 
 /*
 ================
@@ -139,7 +140,7 @@ static void SV_CreateBaseline (void)
 		}
 
 #ifdef FTE_PEXT_TRANS
-		svent->e.baseline.trans = svent->xv.alpha >= 1.0f ? 0 : bound(0, (byte)(svent->xv.alpha * 254.0), 254);
+		svent->e.baseline.trans = SV_EdictTrans(svent);
 #endif
 #ifdef FTE_PEXT_COLOURMOD
 		svent->e.baseline.colourmod[0] = bound(0, svent->xv.colourmod[0] * (256.0f / 8.0f), 255);
@@ -544,6 +545,12 @@ void SV_SpawnServer(char *mapname, qbool devmap, char* entityfile, qbool loading
 	fofs_visibility = ED_FindFieldOffset ("visclients");
 	fofs_hide_players = ED_FindFieldOffset ("hideplayers");
 	fofs_teleported = ED_FindFieldOffset ("teleported");
+	// PR2 mods set xv.alpha through their own extension field call.
+#ifdef USE_PR2
+	fofs_alpha = sv_vm ? 0 : ED_FindFieldOffset("alpha");
+#else
+	fofs_alpha = ED_FindFieldOffset("alpha");
+#endif
 
 	fofs_client_time = ED_FindFieldOffset("client_time");
 	fofs_attack_finished = ED_FindFieldOffset("attack_finished");

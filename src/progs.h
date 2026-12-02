@@ -203,6 +203,7 @@ extern int fofs_client_nextthink;
 extern int fofs_client_thinkindex;
 extern int fofs_client_ping;
 extern int fofs_client_predflags;
+extern int fofs_alpha;
 
 #define EdictFieldFloat(ed, fieldoffset) ((eval_t *)((byte *)(ed)->v + (fieldoffset)))->_float
 #define EdictFieldInt(ed, fieldoffset) ((eval_t *)((byte *)(ed)->v + (fieldoffset)))->_int
