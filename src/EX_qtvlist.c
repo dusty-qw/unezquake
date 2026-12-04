@@ -670,24 +670,40 @@ void qtvlist_joinfromqtv_cmd(void)
 qbool qtvlist_has_stream(const char *address)
 {
 	char host[256];
-	char *port;
+	const char *qwserver = host;
+	char *separator;
+	int port = PORT_SERVER;
 	qbool found;
 
 	if (qtvlist_mutex == NULL || root == NULL || address == NULL) {
 		return false;
 	}
 
-	strlcpy(host, address, sizeof(host));
-	port = strchr(host, ':');
-	if (port) {
-		*port++ = 0;
+	if (strlcpy(host, address, sizeof(host)) >= sizeof(host)) {
+		return false;
+	}
+	separator = strchr(host, ':');
+	if (host[0] == '[' || (separator && strchr(separator + 1, ':'))) {
+		netadr_t adr;
+
+		if (!NET_StringToAdrList(host, &adr, 1) || adr.type != NA_IPV6) {
+			return false;
+		}
+		qwserver = NET_BaseAdrToString(adr);
+		if (adr.port) {
+			port = ntohs(adr.port);
+		}
+	}
+	else if (separator) {
+		*separator = 0;
+		port = Q_atoi(separator + 1);
 	}
 
 	// never block the menu while the list is being downloaded
 	if (SDL_TryLockMutex(qtvlist_mutex) != 0) {
 		return false;
 	}
-	found = qtvlist_find_qtvaddress(host, port ? Q_atoi(port) : 27500) != NULL;
+	found = qtvlist_find_qtvaddress(qwserver, port) != NULL;
 	SDL_UnlockMutex(qtvlist_mutex);
 
 	return found;

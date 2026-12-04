@@ -421,7 +421,7 @@ int MUI_Browser_Snapshot(mui_server_t *out, int max)
 		}
 
 		memset(server, 0, sizeof(*server));
-		strlcpy(server->address, s->display.ip, sizeof(server->address));
+		strlcpy(server->address, NET_AdrToString(s->address), sizeof(server->address));
 		value = ValueForKey(s, "hostname");
 		MUI_PlainText(server->name, value && value[0] ? value : s->display.name, sizeof(server->name));
 		MUI_PlainText(server->map, s->display.map, sizeof(server->map));
@@ -490,7 +490,10 @@ static void MUI_Browser_Connect(const char *address, qbool spectator)
 		return;
 	}
 
-	if (sb_findroutes.integer && NET_StringToAdr(address, &adr)) {
+	if (sb_findroutes.integer && NET_StringToAdrList(address, &adr, 1)) {
+		if (!adr.port) {
+			adr.port = htons(PORT_SERVER);
+		}
 		Cbuf_AddText(spectator ? "spectator 1\n" : "spectator 0\n");
 		SB_PingTree_ConnectBestPath(&adr);
 	}
