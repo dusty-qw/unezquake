@@ -701,7 +701,7 @@ typedef struct {
 									// is rendering at.  always <= realtime
 
 	double		servertime;
-	qbool		servertime_works;	///< Does the server actually send STAT_TIME/svc_time?
+	qbool		servertime_works;	///< Have we received server time through STAT_TIME, svc_time or CSQC?
 	double		gametime;			///< match duration
 	double		gamestarttime;		///< this gets saved on match start
 	double		gamepausetime;		///< this gets increased during the pause
