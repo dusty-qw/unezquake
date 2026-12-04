@@ -534,6 +534,7 @@ static int CL_WriteSoundListChunk(sizebuf_t *buf, int cursor)
 static void CL_WriteDemoStaticEntity(sizebuf_t *buf, const entity_t *ent, int modelindex, int index)
 {
 	int j;
+	qbool extended = modelindex > 255;
 
 	if (cls.fteprotocolextensions2 & FTE_PEXT2_REPLACEMENTDELTAS) {
 		const rd_entity_state_t *raw = CL_RD_Static(index);
@@ -546,15 +547,22 @@ static void CL_WriteDemoStaticEntity(sizebuf_t *buf, const entity_t *ent, int mo
 		return;
 	}
 
-	if (modelindex > 255) {
+#ifdef FTE_PEXT_SCALE
+	extended |= ent->scale && (cls.fteprotocolextensions & FTE_PEXT_SCALE)
+		&& (cls.fteprotocolextensions & FTE_PEXT_SPAWNSTATIC2);
+#endif
+	if (extended) {
 		entity_state_t from = { 0 }, to = { 0 };
-		if ((cls.fteprotocolextensions & (FTE_PEXT_SPAWNSTATIC2 | FTE_PEXT_MODELDBL))
-				!= (FTE_PEXT_SPAWNSTATIC2 | FTE_PEXT_MODELDBL))
+		if (!(cls.fteprotocolextensions & FTE_PEXT_SPAWNSTATIC2)
+			|| (modelindex > 255 && !(cls.fteprotocolextensions & FTE_PEXT_MODELDBL)))
 			return;
 		to.number = 1;
 		to.modelindex = modelindex;
 		to.frame = ent->frame;
 		to.skinnum = ent->skinnum;
+#ifdef FTE_PEXT_SCALE
+		to.scale = bound(0, ent->scale * 16, 255);
+#endif
 		VectorCopy(ent->origin, to.origin);
 		VectorCopy(ent->angles, to.angles);
 		MSG_WriteByte(buf, svc_fte_spawnstatic2);
@@ -576,6 +584,7 @@ static void CL_WriteDemoStaticEntity(sizebuf_t *buf, const entity_t *ent, int mo
 static void CL_WriteDemoBaseline(sizebuf_t *buf, int entity, const entity_state_t *state)
 {
 	int j;
+	qbool extended = state->modelindex > 255;
 
 	if (cls.fteprotocolextensions2 & FTE_PEXT2_REPLACEMENTDELTAS) {
 		const rd_client_entity_t *raw = CL_RD_Baseline(entity);
@@ -590,12 +599,16 @@ static void CL_WriteDemoBaseline(sizebuf_t *buf, int entity, const entity_state_
 
 	if ((unsigned)state->modelindex >= MAX_MODELS)
 		return;
-	if (state->modelindex > 255) {
+#ifdef FTE_PEXT_SCALE
+	extended |= state->scale && (cls.fteprotocolextensions & FTE_PEXT_SCALE)
+		&& (cls.fteprotocolextensions & FTE_PEXT_SPAWNSTATIC2);
+#endif
+	if (extended) {
 		entity_state_t from = { 0 }, to;
 		if (!entity)
 			return;
-		if ((cls.fteprotocolextensions & (FTE_PEXT_SPAWNSTATIC2 | FTE_PEXT_MODELDBL))
-				!= (FTE_PEXT_SPAWNSTATIC2 | FTE_PEXT_MODELDBL))
+		if (!(cls.fteprotocolextensions & FTE_PEXT_SPAWNSTATIC2)
+			|| (state->modelindex > 255 && !(cls.fteprotocolextensions & FTE_PEXT_MODELDBL)))
 			return;
 		to = *state;
 		to.number = entity;

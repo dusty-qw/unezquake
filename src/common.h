@@ -37,6 +37,11 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #include "cvar.h"
 #include "cmd.h"
 #include "net.h"
+
+// Opt in to qwprot's scale fields for both legacy and replacement deltas.
+#ifndef FTE_PEXT_SCALE
+#define FTE_PEXT_SCALE 0x00000002
+#endif
 #include "protocol.h"
 #include "cmodel.h"
 #include "cmdline_params.h"
