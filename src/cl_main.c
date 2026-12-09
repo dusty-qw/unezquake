@@ -1059,7 +1059,7 @@ void CL_TCPConnect_f (void)
 
 	strlcpy(cls.servername, Cmd_Argv (1), sizeof(cls.servername));
 
-	if (!NET_StringToTCPAdr(cls.servername, &address)) {
+	if (!NET_StringToAdr(cls.servername, &address)) {
 		Com_Printf("Bad server address\n");
 		return;
 	}
@@ -2634,6 +2634,8 @@ void CL_Frame(double time)
 		Sys_MSleep(1);
 		return;
 	}
+
+	SB_PingTree_ProcessBuildRequest();
 
 	extratime += time;
 	minframetime = CL_MinFrameTime();
