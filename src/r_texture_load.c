@@ -313,12 +313,25 @@ static const image_load_format_t image_load_formats[] = {
 	{ "pcx", Image_LoadPCX_As32Bit, TEX_NO_PCX }
 };
 
-static byte *R_LoadLinkedImage(const char *basename, int matchwidth, int matchheight, int mode, int *real_width, int *real_height)
+static void R_ImageBasename(const char *filename, char *basename, int size)
+{
+	char *c;
+
+	COM_StripExtension(filename, basename, size);
+	for (c = basename; *c; c++) {
+		if (*c == '*') {
+			*c = '#';
+		}
+	}
+}
+
+static byte *R_LoadLinkedImage(const char *basename, int matchwidth, int matchheight, int mode, int *real_width, int *real_height, qbool *in_gamedir)
 {
 	char name[MAX_QPATH], link[128];
 	vfsfile_t *file;
+	byte *data;
 	const char *extension;
-	qbool has_target;
+	qbool has_target, local_link;
 	size_t i, length;
 
 	snprintf(name, sizeof(name), "%s.link", basename);
@@ -326,6 +339,7 @@ static byte *R_LoadLinkedImage(const char *basename, int matchwidth, int matchhe
 	if (!file) {
 		return NULL;
 	}
+	local_link = in_gamedir && FS_FileInGameDir(name);
 	has_target = VFS_GETS(file, link, sizeof(link)) != NULL;
 	VFS_CLOSE(file);
 	if (!has_target) {
@@ -349,31 +363,23 @@ static byte *R_LoadLinkedImage(const char *basename, int matchwidth, int matchhe
 		}
 		file = FS_OpenVFS(name, "rb", FS_GAME);
 		// The decoder closes the target on success and on failure.
-		return file ? format->function(file, name, matchwidth, matchheight, real_width, real_height) : NULL;
+		data = file ? format->function(file, name, matchwidth, matchheight, real_width, real_height) : NULL;
+		if (data && in_gamedir) {
+			// A mod's link is an explicit replacement, even if its target is shared.
+			*in_gamedir = local_link || FS_FileInGameDir(name);
+		}
+		return data;
 	}
 	return NULL;
 }
 
-byte* R_LoadImagePixels(const char *filename, int matchwidth, int matchheight, int mode, int *real_width, int *real_height)
+// Share format and loose-file precedence with the mod-replacement check.
+static vfsfile_t *R_OpenImage(const char *basename, int mode, char *name, size_t name_size, const image_load_format_t **best)
 {
-	char basename[MAX_QPATH], name[MAX_QPATH];
-	byte *c, *data;
 	vfsfile_t *f = NULL;
-	const image_load_format_t *best = NULL;
 	size_t i;
 
-	COM_StripExtension(filename, basename, sizeof(basename));
-	for (c = (byte *)basename; *c; c++) {
-		if (*c == '*') {
-			*c = '#';
-		}
-	}
-
-	data = R_LoadLinkedImage(basename, matchwidth, matchheight, mode, real_width, real_height);
-	if (data) {
-		return data;
-	}
-
+	*best = NULL;
 	for (i = 0; i < sizeof(image_load_formats) / sizeof(image_load_formats[0]); ++i) {
 		const image_load_format_t *format = &image_load_formats[i];
 		vfsfile_t *file = NULL;
@@ -382,23 +388,41 @@ byte* R_LoadImagePixels(const char *filename, int matchwidth, int matchheight, i
 			continue;
 		}
 
-		snprintf(name, sizeof(name), "%s.%s", basename, format->extension);
+		snprintf(name, name_size, "%s.%s", basename, format->extension);
 		if ((file = FS_OpenVFS(name, "rb", FS_GAME))) {
 			if (f == NULL || (f->copyprotected && !file->copyprotected)) {
 				if (f) {
 					VFS_CLOSE(f);
 				}
 				f = file;
-				best = format;
+				*best = format;
 			}
 			else {
 				VFS_CLOSE(file);
 			}
 		}
 	}
+	if (*best) {
+		snprintf(name, name_size, "%s.%s", basename, (*best)->extension);
+	}
+	return f;
+}
 
+byte* R_LoadImagePixels(const char *filename, int matchwidth, int matchheight, int mode, int *real_width, int *real_height)
+{
+	char basename[MAX_QPATH], name[MAX_QPATH];
+	byte *data;
+	vfsfile_t *f;
+	const image_load_format_t *best;
+
+	R_ImageBasename(filename, basename, sizeof(basename));
+	data = R_LoadLinkedImage(basename, matchwidth, matchheight, mode, real_width, real_height, NULL);
+	if (data) {
+		return data;
+	}
+
+	f = R_OpenImage(basename, mode, name, sizeof(name), &best);
 	if (best && f) {
-		snprintf(name, sizeof(name), "%s.%s", basename, best->extension);
 		if ((data = best->function(f, name, matchwidth, matchheight, real_width, real_height))) {
 			return data;
 		}
@@ -417,20 +441,25 @@ byte* R_LoadImagePixels(const char *filename, int matchwidth, int matchheight, i
 qbool R_ImageInGameDir(const char *filename)
 {
 	char basename[MAX_QPATH], name[MAX_QPATH];
-	size_t i;
+	const image_load_format_t *best;
+	vfsfile_t *file;
+	byte *data;
+	qbool in_gamedir = false;
+	int width, height;
 
-	COM_StripExtension(filename, basename, sizeof(basename));
-	snprintf(name, sizeof(name), "%s.link", basename);
-	if (FS_FileInGameDir(name)) {
-		return true;
+	R_ImageBasename(filename, basename, sizeof(basename));
+	// An unusable link falls back to the normal formats, just as the loader does.
+	data = R_LoadLinkedImage(basename, 0, 0, 0, &width, &height, &in_gamedir);
+	if (data) {
+		Q_free(data);
+		return in_gamedir;
 	}
-	for (i = 0; i < sizeof(image_load_formats) / sizeof(image_load_formats[0]); ++i) {
-		snprintf(name, sizeof(name), "%s.%s", basename, image_load_formats[i].extension);
-		if (FS_FileInGameDir(name)) {
-			return true;
-		}
+	file = R_OpenImage(basename, 0, name, sizeof(name), &best);
+	if (file) {
+		in_gamedir = FS_FileInGameDir(name);
+		VFS_CLOSE(file);
 	}
-	return false;
+	return in_gamedir;
 }
 
 texture_ref R_LoadTexturePixels(byte *data, const char *identifier, int width, int height, int mode)
