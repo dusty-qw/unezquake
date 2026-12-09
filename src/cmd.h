@@ -56,6 +56,10 @@ extern cbuf_t *cbuf_current;
 void Cbuf_AddTextEx (cbuf_t *cbuf, const char *text);
 void Cbuf_InsertTextEx (cbuf_t *cbuf, const char *text);
 void Cbuf_ExecuteEx (cbuf_t *cbuf);
+#ifndef SERVERONLY
+// Apply complete literal fullserverinfo commands in cbuf_svc without running other commands.
+void Cbuf_ExecuteServerinfo(void);
+#endif
 
 void Cbuf_Init (void);
 // allocates an initial text buffer that will grow as needed

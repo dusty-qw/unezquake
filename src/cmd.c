@@ -352,13 +352,142 @@ void Cbuf_InsertTextEx (cbuf_t *cbuf, const char *text)
 
 #define MAX_RUNAWAYLOOP 1000
 
+// Find the first command separator, preserving the command buffer's quote, comment
+// and escaped-newline rules. A result of len means no separator was found.
+static size_t Cbuf_CommandLength(char *text, size_t len, qbool normalize)
+{
+	size_t i;
+	qbool comment = false;
+	int quotes = 0;
+
+	for (i = 0; i < len; i++) {
+		if (cl_curlybraces.integer && text[i] == '\\') {
+			if (i + 1 < len && text[i + 1] == '\n') {
+				if (normalize) {
+					text[i] = text[i + 1] = '\r';
+				}
+				i++;
+				continue;
+			}
+			else if (i + 2 < len && text[i + 1] == '\r' && text[i + 2] == '\n') {
+				if (normalize) {
+					text[i] = text[i + 2] = '\r';
+				}
+				i += 2;
+				continue;
+			}
+		}
+		if (text[i] == '\n') {
+			break;
+		}
+		if (text[i] == '"' && quotes <= 0) {
+			quotes = quotes ? 0 : -1;
+		}
+		else if (quotes >= 0 && cl_curlybraces.integer) {
+			if (text[i] == '{') {
+				quotes++;
+			}
+			else if (text[i] == '}') {
+				quotes--;
+			}
+		}
+		if (comment || quotes) {
+			continue;
+		}
+		if (text[i] == '/' && i + 1 < len && text[i + 1] == '/') {
+			comment = true;
+		}
+		else if (text[i] == ';') {
+			break;
+		}
+	}
+	return i;
+}
+
+#ifndef SERVERONLY
+// Only recognize the literal fullserverinfo "..." form written by servers and
+// demos. Other command syntax stays queued for normal execution.
+static char *Cbuf_FullServerinfo(char *text, size_t len)
+{
+	const char *name = "fullserverinfo";
+	const char *p = text, *end = text + len, *arg, *quote;
+	char *info;
+
+	while (p < end && (*p == ' ' || *p == '\t')) {
+		p++;
+	}
+	if ((size_t)(end - p) <= strlen(name) || memcmp(p, name, strlen(name))) {
+		return NULL;
+	}
+	p += strlen(name);
+	if (*p != ' ' && *p != '\t') {
+		return NULL;
+	}
+	while (p < end && (*p == ' ' || *p == '\t')) {
+		p++;
+	}
+	if (p == end || *p != '"') {
+		return NULL;
+	}
+	arg = ++p;
+	quote = memchr(arg, '"', end - arg);
+	if (!quote || memchr(arg, '\r', quote - arg) || memchr(arg, '\n', quote - arg)) {
+		return NULL;
+	}
+	p = quote + 1;
+	while (p < end && (*p == ' ' || *p == '\t' || *p == '\r')) {
+		p++;
+	}
+	if (p < end && (end - p < 2 || memcmp(p, "//", 2))) {
+		return NULL;
+	}
+	// Copy the entire argument, including strings larger than MAX_COM_TOKEN.
+	info = Q_malloc(quote - arg + 1);
+	memcpy(info, arg, quote - arg);
+	info[quote - arg] = 0;
+	return info;
+}
+
+void Cbuf_ExecuteServerinfo(void)
+{
+	size_t pos = cbuf_svc.text_start, len;
+	char *info;
+	int count = 0;
+
+	while (pos < cbuf_svc.text_end) {
+		len = Cbuf_CommandLength(cbuf_svc.text_buf + pos, cbuf_svc.text_end - pos, false);
+		if (len == cbuf_svc.text_end - pos) {
+			break;
+		}
+		info = Cbuf_FullServerinfo(cbuf_svc.text_buf + pos, len);
+		if (!info) {
+			pos += len + 1;
+			continue;
+		}
+		if (++count > MAX_RUNAWAYLOOP) {
+			Q_free(info);
+			Com_Printf("Recursive serverinfo trigger: clearing server command buffer\n");
+			cbuf_svc.text_start = cbuf_svc.text_end = cbuf_svc.maxsize >> 1;
+			cbuf_svc.wait = false;
+			cbuf_svc.waitCount = cbuf_svc.runAwayLoop = 0;
+			break;
+		}
+		// Remove the command before processing it: triggers may append more text.
+		memmove(cbuf_svc.text_buf + pos, cbuf_svc.text_buf + pos + len + 1,
+			cbuf_svc.text_end - pos - len - 1);
+		cbuf_svc.text_end -= len + 1;
+		CL_SetFullServerinfo(info);
+		Q_free(info);
+		pos = cbuf_svc.text_start;
+	}
+}
+#endif
+
 void Cbuf_ExecuteEx (cbuf_t *cbuf)
 {
 	size_t i, j;
 	size_t cursize, nextsize;
 	char *text, line[1024], *src, *dest;
-	qbool comment;
-	int quotes;
 
 	if (cbuf == &cbuf_safe)
 		gtf++;
@@ -371,59 +500,7 @@ void Cbuf_ExecuteEx (cbuf_t *cbuf)
 		text = (char *) cbuf->text_buf + cbuf->text_start;
 
 		cursize = cbuf->text_end - cbuf->text_start;
-		comment = false;
-		quotes = 0;
-
-		for (i = 0; i < cursize; i++)
-		{
-			if (cl_curlybraces.integer)
-			{
-				if (text[i] == '\\')
-				{
-					if (i + 1 < cursize && text[i+1] == '\n')
-					{ // escaped endline
-						text[i] = text[i+1] = '\r'; // '\r' removed later during copying
-						i++;
-						continue;
-					}
-					else if (i + 2 < cursize && text[i+1] == '\r' && text[i+2] == '\n')
-					{ // escaped dos endline
-						text[i] = text[i+2] = '\r';
-						i+=2;
-						continue;
-					}
-				}
-			}
-
-			if (text[i] == '\n')
-				break;
-
-			if (text[i] == '"' && quotes <= 0)
-			{
-				if (!quotes)
-					quotes = -1;
-				else
-					quotes = 0;
-			}
-			else if (quotes >= 0)
-			{
-				if (cl_curlybraces.integer)
-				{
-					if (text[i] == '{')
-						quotes++;
-					else if (text[i] == '}')
-						quotes--;
-				}
-			}
-
-			if (comment || quotes)
-				continue;
-
-			if (text[i] == '/' && i + 1 < cursize && text[i + 1] == '/')
-				comment = true;
-			else if (text[i] == ';' && !quotes)
-				break;
-		}
+		i = Cbuf_CommandLength(text, cursize, true);
 
 		if ((cursize - i) < nextsize) // have we reached the next command?
 			nextsize = cursize - i;

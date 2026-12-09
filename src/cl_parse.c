@@ -3803,67 +3803,9 @@ void CL_ParsePrint (void)
 	CL_ProcessPrint (level, s0);
 }
 
-// True when cbuf_svc ends in a line that Cbuf_ExecuteEx would join with the next stufftext.
-static qbool CL_StufftextLinePending(void)
-{
-	extern cvar_t cl_curlybraces;
-	const char *text = cbuf_svc.text_buf + cbuf_svc.text_start;
-	size_t len = cbuf_svc.text_end - cbuf_svc.text_start;
-
-	if (!len) {
-		return false;
-	}
-	if (text[len - 1] != '\n') {
-		return true;
-	}
-	// with cl_curlybraces a backslash escapes the newline
-	if (len >= 2 && text[len - 2] == '\r') {
-		len--;
-	}
-	return cl_curlybraces.integer && len >= 2 && text[len - 2] == '\\';
-}
-
-// True when the text waiting in cbuf_svc holds a fullserverinfo, which has to run before a newer one.
-static qbool CL_StufftextFullServerinfoPending(void)
-{
-	const char *text = cbuf_svc.text_buf + cbuf_svc.text_start;
-	size_t len = cbuf_svc.text_end - cbuf_svc.text_start;
-	const size_t n = sizeof("fullserverinfo") - 1;
-	size_t i;
-
-	for (i = 0; i + n <= len; i++) {
-		if (!memcmp(text + i, "fullserverinfo", n)) {
-			return true;
-		}
-	}
-	return false;
-}
-
-// Returns the string of a stufftext that is exactly one fullserverinfo "<string>" line,
-// or NULL for anything the command buffer has to parse.
-static char *CL_FullServerinfoStufftext(char *s)
-{
-	const size_t prefix = sizeof("fullserverinfo \"") - 1;
-	char *arg;
-	size_t len;
-
-	if (strncmp(s, "fullserverinfo \"", prefix) || CL_StufftextLinePending()
-	    || CL_StufftextFullServerinfoPending()) {
-		return NULL;
-	}
-	arg = s + prefix;
-	len = strlen(arg);
-	if (len < 2 || strcmp(arg + len - 2, "\"\n") || strcspn(arg, "\"\n\r") != len - 2) {
-		return NULL;
-	}
-	arg[len - 2] = 0;
-	return arg;
-}
-
 void CL_ParseStufftext (void) 
 {
 	char *s = MSG_ReadString();
-	char *arg;
 
 	// Always process demomarks, regardless of who inserted them
 	if (!strcmp(s, "//demomark\n"))
@@ -4120,15 +4062,13 @@ void CL_ParseStufftext (void)
 		}
 	}
 #endif
-	else if ((arg = CL_FullServerinfoStufftext(s)))
-	{
-		// applied now, so that it cannot overwrite the svc_serverinfo updates that follow
-		CL_SetFullServerinfo(arg);
-	}
 	else
 	{
 		Cbuf_AddTextEx(&cbuf_svc, s);
 	}
+
+	// Keep full snapshots in wire order with svc_serverinfo, without running aliases or wait.
+	Cbuf_ExecuteServerinfo();
 
 	// FTE pipelines RD signon lists; apply serverinfo before resource loading.
 	if ((cls.demoplayback && cls.state != ca_active)

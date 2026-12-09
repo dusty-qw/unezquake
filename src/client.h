@@ -986,6 +986,7 @@ extern byte		*host_colormap;
 void CL_Init (void);
 // Allocates cl.serverinfo at the default size; CL_Init applies cl_serverinfo_bytelimit.
 void CL_InitServerinfo (void);
+void CL_SetFullServerinfo(const char *info);
 void CL_ClearState (void);
 void CL_BeginServerConnect(void);
 void CL_Disconnect (void);

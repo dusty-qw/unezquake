@@ -344,7 +344,7 @@ int Info_PackString(const char *info, char *out, int outsize, const char *priori
 
 // Keys a cut serverinfo string keeps first: what a client reads while it loads the map,
 // the match state, what a server browser shows, what limits the client, then the star keys.
-#define SERVERINFO_PRIORITY "*z_ext,deathmatch,status,hostname,map,timelimit,fraglimit,maxclients,maxspectators,maxfps,fpd,teamplay,*admin,*gamedir,*version,*"
+#define SERVERINFO_PRIORITY "*z_ext,*csprogs,*csprogssize,*csprogsname,deathmatch,status,hostname,map,timelimit,fraglimit,maxclients,maxspectators,maxfps,fpd,teamplay,*admin,*gamedir,*version,*"
 
 // Resizes the serverinfo buffer *info of *size bytes to the size in value; prints why,
 // for the cvar name, and returns false for an invalid size, a failed allocation or a message trigger.
