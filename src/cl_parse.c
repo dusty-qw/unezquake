@@ -55,6 +55,7 @@ $Id: cl_parse.c,v 1.135 2007-10-28 19:56:44 qqshka Exp $
 #include <stdio.h>
 #include "r_part_script.h"
 #include "cl_tent.h"
+#include "csqc_client.h"
 
 int CL_LoginImageId(const char* name);
 
@@ -631,6 +632,7 @@ qbool CL_CheckOrDownloadFile(const char *filename)
 	}
 
 	cls.downloadnumber++;
+	cls.downloadrequested = true;
 
 	return false;
 }
@@ -1173,16 +1175,23 @@ void CL_FinishDownload(void)
 		fclose (cls.download);
 
 		if (cls.downloadpercent == 100) {
-			int error = Sys_RenameNoReplace(cls.downloadtempname, cls.downloadname);
-
 			Com_DPrintf("Download took %.1f seconds\n", Sys_DoubleTime() - cls.downloadstarttime);
-			if (error == EEXIST) {
-				Com_Printf("Keeping existing file %s.\n", cls.downloadname);
-				Sys_remove(cls.downloadtempname);
-			}
-			else if (error) {
-				Com_Printf("Failed to rename %s to %s.\n", cls.downloadtempname, cls.downloadname);
-				Sys_remove(cls.downloadtempname);
+			// Validate before renaming: a csprogs crc slot must only hold bytes the
+			// server advertised. On failure the hook removes the temp file and
+			// returns false; other downloads always pass.
+			if (CSQC_Client_ValidateDownload(cls.downloadtempname, cls.downloadname)) {
+				int error = Sys_RenameNoReplace(cls.downloadtempname, cls.downloadname);
+
+				if (error == EEXIST) {
+					Com_Printf("Keeping existing file %s.\n", cls.downloadname);
+					Sys_remove(cls.downloadtempname);
+				}
+				else if (error) {
+					Com_Printf("Failed to rename %s to %s.\n", cls.downloadtempname, cls.downloadname);
+					Sys_remove(cls.downloadtempname);
+				}
+
+				CSQC_Client_ModelDownloadFinished(cls.downloadname);
 			}
 		} else {
 			/* If download didn't complete, remove the unfinished leftover .tmp file ... */
@@ -1191,8 +1200,10 @@ void CL_FinishDownload(void)
 	}
 
 	cls.download = NULL;
+	cls.downloadrequested = false;
 	cls.downloadpercent = 0;
 	cls.downloadmethod = DL_NONE;
+	CSQC_Client_DownloadFinished(cls.downloadname);
 
 	// VFS-FIXME: D-Kure: Surely there is somewhere better for this in fs.c
 	filesystemchanged = true;
@@ -2405,7 +2416,9 @@ void CL_ParseStartSoundPacket(qbool extended)
 		return;
 	}
 
-    S_StartSound (ent, channel, cl.sound_precache[sound_num], pos, volume/255.0, attenuation);
+	if (!CSQC_Client_EventSound(ent, channel, cl.sound_name[sound_num], volume / 255.0, attenuation, pos, 1.0f, 0.0f)) {
+		S_StartSound(ent, channel, cl.sound_precache[sound_num], pos, volume / 255.0, attenuation);
+	}
 
 	if (ent == cl.playernum+1)
 		TP_CheckPickupSound (cl.sound_name[sound_num], pos);
@@ -3157,9 +3170,7 @@ static void FlushString (const wchar *s, int level, qbool team, int offset)
 	wchar zomfg[4096]; // FIXME
 	cfrags_format cff = {0, 0, 0, 0, 0, 0, false}; // Stats_ParsePrint stuff
 
-	// During gametime, use notify for team messages only
-	if (con_mm2_only.integer && !team && !(cl.standby || cl.countdown))
-		Print_flags[Print_current] |= PR_NONOTIFY;
+	qbool handled;
 
 	s0 = wcs2str (s);
 	f = strstr (s0, name.string);
@@ -3225,30 +3236,57 @@ static void FlushString (const wchar *s, int level, qbool team, int offset)
 		return;
 	}
 
-	// Colorize player names here
-	if (scr_coloredfrags.value && cff.isFragMsg && cff.p1len) {
-		text = CL_ColorizeFragMessage(text, &cff);
-	}
+	// The module gets the complete line, assembled in cl.sprint_buf and already
+	// filtered by CL_ProcessPrint (ignore/flood/msg_filter/chat sound). A handled
+	// line skips only the console output: the processing below still runs, and the
+	// print attributes (notify/timestamp) must not leak onto the next line.
+	handled = !cls.demoseeking && CSQC_Client_ParsePrint(s0, level);
 
-	if (level == PRINT_CHAT) {
-		text = CL_ApplyNickOverrideToChat(text, s0);
-		text = CL_Emoticons_Replace(text);
-	}
-
-	/* FIXME
-	 * disconnect: There should be something like Com_PrintfW...
-	 * we have to *Print* message with one Con_Printf/Con_PrintfW call
-	 * else re_triggers with remove option will be fucked
-	 * so we have to use additional buffer
-	 */
-	memset (zomfg, 0, sizeof (zomfg));
-	qwcslcpy (zomfg, str2wcs(mark), sizeof (zomfg) / sizeof (wchar));
-	qwcslcpy (zomfg + qwcslen (zomfg), text, sizeof (zomfg) / sizeof (wchar) - qwcslen (zomfg));
-	if (cl_showFragsMessages.value || !cff.isFragMsg) {
-		if (cl_showFragsMessages.integer == 2 && cff.isFragMsg) {
+	if (!handled) {
+		// During gametime, use notify for team messages only
+		if (con_mm2_only.integer && !team && !(cl.standby || cl.countdown)) {
 			Print_flags[Print_current] |= PR_NONOTIFY;
 		}
-		Con_PrintW(zomfg); // FIXME logging
+
+		if (con_timestamps.integer && s0[0] && s0[0] != '\n' && s0[0] != '\r') {
+			SYSTEMTIME lt;
+			char tmpbuf[16];
+			GetLocalTime(&lt);
+			if (con_timestamps.integer == 2 && (cl.spectator || cls.demoplayback || cl.standby)) {
+				snprintf(tmpbuf, sizeof(tmpbuf), "%2d:%02d:%02d ", lt.wHour, lt.wMinute, lt.wSecond);
+				Com_Printf("%s", tmpbuf);
+			}
+			else {
+				snprintf(tmpbuf, sizeof(tmpbuf), "%2d:%02d ", lt.wHour, lt.wMinute);
+				Com_Printf("%s", tmpbuf);
+			}
+		}
+
+		// Colorize player names here
+		if (scr_coloredfrags.value && cff.isFragMsg && cff.p1len) {
+			text = CL_ColorizeFragMessage(text, &cff);
+		}
+
+		if (level == PRINT_CHAT) {
+			text = CL_ApplyNickOverrideToChat(text, s0);
+			text = CL_Emoticons_Replace(text);
+		}
+
+		/* FIXME
+		 * disconnect: There should be something like Com_PrintfW...
+		 * we have to *Print* message with one Con_Printf/Con_PrintfW call
+		 * else re_triggers with remove option will be fucked
+		 * so we have to use additional buffer
+		 */
+		memset (zomfg, 0, sizeof (zomfg));
+		qwcslcpy (zomfg, str2wcs(mark), sizeof (zomfg) / sizeof (wchar));
+		qwcslcpy (zomfg + qwcslen (zomfg), text, sizeof (zomfg) / sizeof (wchar) - qwcslen (zomfg));
+		if (cl_showFragsMessages.value || !cff.isFragMsg) {
+			if (cl_showFragsMessages.integer == 2 && cff.isFragMsg) {
+				Print_flags[Print_current] |= PR_NONOTIFY;
+			}
+			Con_PrintW(zomfg); // FIXME logging
+		}
 	}
 
 	if (level >= 4)
@@ -3709,24 +3747,6 @@ void CL_ProcessPrint (int level, char* s0)
 		if (level >= PRINT_HIGH && s[0]) // actually there are no need for level >= PRINT_HIGH check
 			VID_NotifyActivity();
 
-		if (s[0])  // KT sometimes sends empty strings
-		{
-			// @CHECKME@
-			if (con_timestamps.integer) {
-				SYSTEMTIME lt;
-				char tmpbuf[16];
-				GetLocalTime (&lt);
-				if (con_timestamps.integer == 2 && (cl.spectator || cls.demoplayback || cl.standby)) {
-					snprintf(tmpbuf, sizeof(tmpbuf), "%2d:%02d:%02d ", lt.wHour, lt.wMinute, lt.wSecond);
-					Com_Printf(tmpbuf);
-				}
-				else {
-					snprintf(tmpbuf, sizeof(tmpbuf), "%2d:%02d ", lt.wHour, lt.wMinute);
-					Com_Printf(tmpbuf);
-				}
-			}
-		}
-
 		if (cl_nofake.value == 1 || (cl_nofake.value == 2 && flags != 2)) 
 		{
 			for (p = s; *p; p++)
@@ -3781,13 +3801,16 @@ void CL_ProcessPrint (int level, char* s0)
 	qwcslcpy (cl.sprint_buf + qwcslen(cl.sprint_buf), s, sizeof(cl.sprint_buf)/sizeof(wchar) - qwcslen(cl.sprint_buf));
 	cl.sprint_level = level;
 
-	if ((p = qwcsrchr(cl.sprint_buf, '\n'))) 
+	// One CSQC_Parse_Print per line: a single svc_print may carry several
+	// newlines. The chat prefix offset belongs to the first line only.
+	while ((p = qwcschr(cl.sprint_buf, '\n')))
 	{
 		len = p - cl.sprint_buf + 1;
 		memcpy(str, cl.sprint_buf, len * sizeof(wchar));
 		str[len] = '\0';
 		qwcslcpy (cl.sprint_buf, p + 1, sizeof(cl.sprint_buf)/sizeof(wchar));
 		FlushString (str, level, (flags == 2), offset);
+		offset = 0;
 	}
 }
 
@@ -3800,6 +3823,7 @@ void CL_ParsePrint (void)
 		return;
 	}
 
+	// The module is hooked in FlushString, i.e. on the assembled, filtered line.
 	CL_ProcessPrint (level, s0);
 }
 
@@ -3957,8 +3981,16 @@ void CL_ParseStufftext (void)
 		char tmp[128];
 		char data[1024] = "cmd pext";
 		int ext;
+		qbool extensions_selected = cls.state >= ca_onserver;
+#ifdef PROTOCOL_VERSION_FTE
+		extensions_selected |= cls.fteprotocolextensions != 0;
+#endif
+#ifdef PROTOCOL_VERSION_FTE2
+		extensions_selected |= cls.fteprotocolextensions2 != 0;
+#endif
 #ifdef PROTOCOL_VERSION_MVD1
 		unsigned int supported_mvdpext1 = CL_SupportedMVDExtensions1();
+		extensions_selected |= cls.mvdprotocolextensions1 != 0;
 #endif
 		qbool ezcsqc_selected = false;
 
@@ -3968,19 +4000,21 @@ void CL_ParseStufftext (void)
 		 * selected extension mask. In that case, advertise the EZCSQC contract
 		 * we support instead of falling back to legacy weapon prediction.
 		 */
-		ezcsqc_selected = cls.mvdprotocolextensions1 ?
+		ezcsqc_selected = extensions_selected ?
 			((cls.mvdprotocolextensions1 & MVD_PEXT1_EZCSQC) != 0) :
 			((supported_mvdpext1 & MVD_PEXT1_EZCSQC) != 0);
 #endif
 
 #ifdef PROTOCOL_VERSION_FTE
-		ext = cls.fteprotocolextensions ? cls.fteprotocolextensions : CL_SupportedFTEExtensions();
+		ext = extensions_selected ? cls.fteprotocolextensions : CL_SupportedFTEExtensions();
+		// Sample the user's module opt-in before adding the native transport bit.
+		// A later reply only echoes the server's negotiated mask.
+		if (!extensions_selected) {
+			cls.fteprotocolextensions_offered = ext;
+		}
 #if defined(FTE_PEXT_CSQC) && defined(MVD_PEXT1_EZCSQC)
 		if (ezcsqc_selected) {
 			ext |= FTE_PEXT_CSQC;
-		}
-		else {
-			ext &= ~FTE_PEXT_CSQC;
 		}
 #endif
 		snprintf(tmp, sizeof(tmp), " 0x%x 0x%x", PROTOCOL_VERSION_FTE, ext);
@@ -3989,14 +4023,14 @@ void CL_ParseStufftext (void)
 #endif // PROTOCOL_VERSION_FTE 
 
 #ifdef PROTOCOL_VERSION_FTE2
-		ext = cls.fteprotocolextensions2 ? cls.fteprotocolextensions2 : CL_SupportedFTEExtensions2();
+		ext = extensions_selected ? cls.fteprotocolextensions2 : CL_SupportedFTEExtensions2();
 		snprintf(tmp, sizeof(tmp), " 0x%x 0x%x", PROTOCOL_VERSION_FTE2, ext);
 		Com_Printf_State(PRINT_DBG, "PEXT: 0x%x is fte protocol ver and 0x%x is fteprotocolextensions2\n", PROTOCOL_VERSION_FTE2, ext);
 		strlcat(data, tmp, sizeof(data));
 #endif // PROTOCOL_VERSION_FTE2 
 
 #ifdef PROTOCOL_VERSION_MVD1
-		ext = cls.mvdprotocolextensions1 ? cls.mvdprotocolextensions1 : supported_mvdpext1;
+		ext = extensions_selected ? cls.mvdprotocolextensions1 : supported_mvdpext1;
 #ifdef MVD_PEXT1_EZCSQC
 		if (ezcsqc_selected) {
 			ext |= MVD_PEXT1_EZCSQC;
@@ -4082,8 +4116,15 @@ void CL_SetStat (int stat, int value)
 	int	j;
 	extern cvar_t scr_gameclock;
 
-	if (stat < 0 || stat >= MAX_CL_STATS) {
+	if (stat < 0 || stat > 255) {
 		Host_Error("CL_SetStat: %i is invalid", stat);
+		return;
+	}
+
+	// Extended stats 32..255 (sent to FTE_PEXT_CSQC clients). cl.stats[] holds only
+	// the standard 0..31; extended stats go to the CSQC store read by getstati/getstatf.
+	if (stat >= MAX_CL_STATS) {
+		CSQC_Client_SetStat(stat, value);
 		return;
 	}
 
@@ -4131,6 +4172,10 @@ void CL_SetStat (int stat, int value)
 	}
 
 	cl.stats[stat] = value;
+
+	// Keep the getstatf (#331) float cache in sync with the standard int stat
+	// (extended indices returned earlier).
+	CSQC_Client_SetStat(stat, value);
 
 #ifdef FTE_PEXT_ACCURATETIMINGS
 	if (stat == STAT_TIME && (cls.fteprotocolextensions & FTE_PEXT_ACCURATETIMINGS))
@@ -4365,7 +4410,7 @@ static void CL_RotateCmd(usercmd_t* cmd, float yaw_delta)
 }
 
 // svc_fte_precache: a model, sound or particle effect precached after the map started.
-static void CL_ParseFTEPrecache(void)
+void CL_ParseFTEPrecache(void)
 {
 	int code = (unsigned short)MSG_ReadShort();
 	const char *name = MSG_ReadString();
@@ -4375,6 +4420,7 @@ static void CL_ParseFTEPrecache(void)
 	if (type == FTEPC_PARTICLE) {
 		CL_SetServerParticleEffect(index, name);
 	}
+	CSQC_Client_Precache(type, index, name);
 }
 
 void CL_ParseServerMessage (void) 
@@ -4522,12 +4568,12 @@ void CL_ParseServerMessage (void)
 					if (CL_Demo_SkipMessage (true))
 						break;
 
-					if (!cls.demoseeking)
-					{
-						if (!CL_SearchForReTriggers(s, RE_PRINT_CENTER))
-							SCR_CenterPrint(s);
-						Print_flags[Print_current] = 0;
+					if (CSQC_Client_ParseCenterPrint(s)) {
+						break;
 					}
+					if (!CL_SearchForReTriggers(s, RE_PRINT_CENTER))
+						SCR_CenterPrint(s);
+					Print_flags[Print_current] = 0;
 					break;
 				}
 			case svc_stufftext:
@@ -4549,6 +4595,8 @@ void CL_ParseServerMessage (void)
 				}
 			case svc_setangle:
 				{
+					qbool sa_handled = false;
+
 					if (cls.mvdplayback || (cls.mvdprotocolextensions1 & MVD_PEXT1_HIGHLAGTELEPORT)) {
 						j = MSG_ReadByte();
 					}
@@ -4563,6 +4611,12 @@ void CL_ParseServerMessage (void)
 
 					CL_DisableLerpMove();
 
+					// Not called for MVD playback; a nonzero return skips the engine's
+					// own angle update below.
+					if (!cls.mvdplayback) {
+						sa_handled = CSQC_Client_ParseSetAngles(newangles, false);
+					}
+
 					if (cls.mvdplayback) 
 					{
 						mvd_fixangle |= 1u << j;
@@ -4571,7 +4625,7 @@ void CL_ParseServerMessage (void)
 							VectorCopy(newangles, cl.viewangles);
 						}
 					} 
-					else {
+					else if (!sa_handled) {
 						VectorCopy (newangles, cl.viewangles);
 
 						if ((cls.mvdprotocolextensions1 & MVD_PEXT1_HIGHLAGTELEPORT) && j) {
@@ -4804,11 +4858,16 @@ void CL_ParseServerMessage (void)
 				}
 			case svc_finale:
 				{
+					char *finstr;
+
 					cl.intermission = 2;
 					cl.completed_time = cls.demoplayback ? cls.demotime : cls.realtime;
 					cl.solo_completed_time = cl.servertime;
 					vid.recalc_refdef = true;	// go to full screen
-					SCR_CenterPrint(MSG_ReadString ());
+					finstr = MSG_ReadString();
+					if (!CSQC_Client_ParseCenterPrint(finstr)) {
+						SCR_CenterPrint(finstr);
+					}
 					break;
 				}
 			case svc_sellscreen:
@@ -4852,6 +4911,62 @@ void CL_ParseServerMessage (void)
 					CL_ParseServerInfoChange();
 					break;
 				}
+#ifdef FTE_PEXT_CSQC
+			case svc_fte_csqcentities:
+				{
+					// Native EZCSQC has its own payload schema on this transport.
+#ifdef MVD_PEXT1_EZCSQC
+					if (CL_ServerUsesEZCSQCSetup()) {
+						CL_EZCSQC_ParseEntities();
+					}
+					else
+#endif
+					{
+						CSQC_Client_ParseEntities(false);
+					}
+					break;
+				}
+			case svc_fte_csqcentities_sized:
+				{
+					// Sized variant (92): a short length precedes each entity's payload.
+					CSQC_Client_ParseEntities(true);
+					break;
+				}
+			case svc_fte_updatestatstring:
+				{
+					// [byte idx][string]. QW has no standard 0..31 string stats, so
+					// those indices are read and ignored; idx>=32 goes to the extended
+					// CSQC store.
+					i = MSG_ReadByte();
+					s = MSG_ReadString();
+					if (i >= MAX_CL_STATS) {
+						CSQC_Client_SetStatString(i, s);
+					}
+					break;
+				}
+			case svc_fte_updatestatfloat:
+				{
+					// [byte idx][float]. idx < MAX_CL_STATS also updates the standard
+					// engine stat as an int; idx>=32 goes to the extended CSQC store.
+					// The exact float is kept for getstatf (#331) so a standard index
+					// is not truncated.
+					float fstat;
+					i = MSG_ReadByte();
+					fstat = MSG_ReadFloat();
+					// The float is server-controlled.
+					if (i < MAX_CL_STATS) {
+						CL_SetStat(i, Q_ftoi(fstat));
+					}
+					// In MVD CL_SetStat routes the int to cl.players[lastto] and
+					// returns early for a dem_multiple block or an untracked player;
+					// the float cache must follow the same routing, otherwise
+					// getstatf() reports another player's value.
+					if (i >= MAX_CL_STATS || !cls.mvdplayback || (cls.lasttype != dem_multiple && Cam_TrackNum() == cls.lastto)) {
+						CSQC_Client_SetStatFloat(i, fstat);
+					}
+					break;
+				}
+#endif
 			case svc_download:
 				{
 					CL_ParseDownload();
@@ -4916,18 +5031,6 @@ void CL_ParseServerMessage (void)
 					break;
 			}
 #endif  // PROTOCOL_VERSION_FTE
-#ifdef FTE_PEXT_CSQC
-			case svc_fte_csqcentities:
-				{
-					if ((cls.fteprotocolextensions & FTE_PEXT_CSQC) && CL_ServerSupportsEZCSQC()) {
-						CL_EZCSQC_ParseEntities();
-					}
-					else {
-						Host_Error("CL_ParseServerMessage: svc_fte_csqcentities without native EZCSQC support");
-					}
-					break;
-				}
-#endif
 			case svc_fte_soundextended:
 				if (!(cls.fteprotocolextensions & FTE_PEXT_SOUNDDBL)
 					&& !(cls.fteprotocolextensions2 & FTE_PEXT2_REPLACEMENTDELTAS))
@@ -5001,6 +5104,16 @@ void CL_ParseServerMessage (void)
 				}
 			case svc_qizmovoice:
 				{
+					// svc 83 is both qizmovoice and svc_fte_cgamepacket; with
+					// FTE_PEXT_CSQC negotiated it is a cgamepacket for the module. Gate
+					// on the negotiated extensions, not the live cvar, so changing
+					// cl_pext_csqc mid-session does not change the parse layout.
+#ifdef FTE_PEXT_CSQC
+					if (cls.fteprotocolextensions & FTE_PEXT_CSQC) {
+						CSQC_Client_ParseEvent(false);
+						break;
+					}
+#endif
 					CL_ParseQizmoVoice();
 					break;
 				}
@@ -5010,6 +5123,28 @@ void CL_ParseServerMessage (void)
 				CL_ParsePacketSimpleProjectiles();
 				break;
 			}
+#endif
+#ifdef FTE_PEXT_CSQC
+			case svc_fte_cgamepacket_sized:
+				{
+					// Sized cgamepacket (90): [90][short len][payload], payload as for 83.
+					// len counts the payload only, so payload_start is taken after it.
+					// len is read unsigned, although FTE reads it signed: a signed
+					// value >= 0x8000 would rewind the parser behind the payload.
+					int payload_len = (unsigned short)MSG_ReadShort();
+					int payload_start = msg_readcount;
+					if (cls.fteprotocolextensions & FTE_PEXT_CSQC) {
+						CSQC_Client_ParseEvent(true);
+					}
+					CSQC_Client_SizedRewind(payload_start, payload_len);
+					break;
+				}
+			case svc_fte_temp_entity_sized:
+				{
+					// FTE sized temp entity (91): drained by length.
+					CSQC_Client_DrainTempEntSizedMsg();
+					break;
+				}
 #endif
 		}
 

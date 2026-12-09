@@ -173,20 +173,14 @@ int NUM_FOR_EDICT(edict_t *e);
 #define	E_STRING(e,o) (PR1_GetString(*(string_t *)&((float*)e->v)[PR_FIELDOFS(o)]))
 
 typedef void		(*builtin_t) (void);
-extern	builtin_t	*pr_builtins;
 extern	int		pr_numbuiltins;
-
-extern	int		pr_argc;
-
-extern	qbool	pr_trace;
-extern	dfunction_t	*pr_xfunction;
-extern	int		pr_xstatement;
 
 extern func_t mod_ConsoleCmd, mod_UserCmd;
 extern func_t mod_UserInfo_Changed, mod_localinfoChanged;
 extern func_t mod_ChatMessage;
 extern func_t mod_SpectatorConnect, mod_SpectatorDisconnect, mod_SpectatorThink;
 extern func_t GE_ClientCommand, GE_PausedTic, GE_ShouldPause;
+extern func_t mod_ParseClientCommand;
 
 extern int fofs_items2; // ZQ_ITEMS2 extension
 extern int fofs_vw_index;	// ZQ_VWEP
@@ -204,6 +198,8 @@ extern int fofs_client_thinkindex;
 extern int fofs_client_ping;
 extern int fofs_client_predflags;
 extern int fofs_alpha;
+extern int fofs_traileffectnum;
+extern int fofs_emiteffectnum;
 
 #define EdictFieldFloat(ed, fieldoffset) ((eval_t *)((byte *)(ed)->v + (fieldoffset)))->_float
 #define EdictFieldInt(ed, fieldoffset) ((eval_t *)((byte *)(ed)->v + (fieldoffset)))->_int
@@ -232,6 +228,10 @@ void PR1_SetString(string_t* address, char* s);
 void PR_SetTmpString(string_t* address, const char *s);
 
 void PR1_LoadProgs (void);
+#ifdef WITH_NQPROGS
+qbool PR1_NQProgsIsClosest(void);
+void PR1_RegisterNQCvars(void);
+#endif
 void PR1_InitProg(void);
 void PR1_Init(void);
 
@@ -246,6 +246,7 @@ void PR1_GameClientPostThink(int spec);
 qbool PR1_ClientSay(int isTeamSay, char *message);
 void PR1_PausedTic(float duration);
 qbool PR1_ClientCmd(void);
+qbool PR1_ParseClientCmd(const char *text);
 
 #define PR1_GameSetChangeParms() PR_ExecuteProgram(PR_GLOBAL(SetChangeParms))
 #define PR1_GameSetNewParms() PR_ExecuteProgram(PR_GLOBAL(SetNewParms))

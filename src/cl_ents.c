@@ -27,6 +27,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #include "qmb_particles.h"
 #include "rulesets.h"
 #include "teamplay.h"
+#include "csqc_client.h"
 
 #define CL_PREDICT_SCALE_DEFAULT_THRESHOLD 320.0f
 #define CL_PREDICT_LERP_SNAP_DISTANCE 120.0f
@@ -681,6 +682,7 @@ void CL_ClearScene(void) {
 	}
 	memset(cl_visents.typecount, 0, sizeof(cl_visents.typecount));
 	cl_visents.count = 0;
+	CSQC_Client_ClearViewModels();
 }
 
 void CL_AddEntityToList(visentlist_t* list, visentlist_entrytype_t vistype, entity_t* ent, modtype_t type, qbool shell)
@@ -1410,6 +1412,9 @@ void CL_ParsePacketEntities (qbool delta)
 	}
 
 	newp->num_entities = newindex;
+	if (cl.validsequence) {
+		CSQC_Client_SnapshotAccepted(false);
+	}
 	if (copy) {
 		// do this incase it's FTE demo...
 		memcpy(&cl.frames[1], &cl.frames[0], sizeof(cl.frames[1]));
@@ -1521,6 +1526,11 @@ void CL_LinkPacketEntities(void)
 		}
 		else {
 			state = &pack->entities[pnum];
+		}
+
+		// MASK_DELTA: the module's delta callback took ownership of this entity.
+		if (CSQC_Client_DeltaEntityOwned(state->number)) {
+			continue;
 		}
 		cent = &cl_entities[state->number];
 
@@ -1781,7 +1791,7 @@ void CL_LinkPacketEntities(void)
 
 		// Add trails
 		VectorCopy(ent.origin, cent->lerp_origin);
-		if ((model->flags & ~EF_ROTATE) || model->modhint || (model->traileffect != P_INVALID && PScript_DynamicActive())) {
+		if ((model->flags & ~EF_ROTATE) || model->modhint || ((model->traileffect != P_INVALID || CL_EntityTrailEffect(state->number) != P_INVALID) && PScript_DynamicActive())) {
 			CL_AddParticleTrail(&ent, cent, &cst_lt, state);
 		}
 
@@ -2415,6 +2425,7 @@ void CL_RD_PublishFrame(void)
 	frame->invalid = false;
 	cl.servertime = CL_RD_Time(false);
 	cl.servertime_works = true;
+	CSQC_Client_SnapshotAccepted(true);
 	if (cls.mvdplayback && (!cl.rd->player_lerp_valid
 		|| cl.rd->player_lerp_frame != cl.parsecount
 		|| cl.rd->player_lerp_time != cl.servertime)) {
@@ -3158,6 +3169,11 @@ static void CL_LinkPlayers(void)
 			}
 		}
 
+		// MASK_DELTA: the module's delta callback took ownership of this player.
+		if (CSQC_Client_DeltaPlayerOwned(j)) {
+			continue;
+		}
+
 		// spawn light flashes, even ones coming from invisible objects
 		if (r_powerupglow.value && !(r_powerupglow.value == 2 && j == cl.viewplayernum)) 
 		{
@@ -3543,6 +3559,7 @@ void CL_SetSolidEntities (void)
 			}
 			phys = &pmove.physents[pmove.numphysent++];
 			memset(phys, 0, sizeof(*phys));
+			phys->info = state->number;
 			VectorCopy(state->origin, phys->origin);
 			VectorSet(phys->mins, -(int)(solid & 31)*8, -(int)(solid & 31)*8, -(int)((solid >> 5)&31)*8);
 			VectorSet(phys->maxs, (solid & 31)*8, (solid & 31)*8, ((solid >> 10)&63)*8-32);
@@ -3565,7 +3582,7 @@ void CL_SetSolidEntities (void)
 				state->trans > 0 && state->trans < 255 ? true : false;
 #endif
 			VectorCopy (state->origin, pmove.physents[pmove.numphysent].origin);
-			pmove.physents[pmove.numphysent].info = state->number;
+			pmove.physents[pmove.numphysent].info = state->number; // lets #347 exclude the simulated entity
 			pmove.numphysent++;
 		}
 	}
@@ -3699,21 +3716,22 @@ void CL_SetSolidPlayers(int playernum)
 	CL_SetSolidPlayersEx(playernum, true);
 }
 
-// Builds the visedicts array for cl.time
-// Made up of: clients, packet_entities, nails, and tents
-void CL_EmitEntities (void) 
+static qbool CL_EmitEntitiesReady(void)
 {
 	if (cls.state != ca_active)
-		return;
+		return false;
 
 	if (cls.demoseeking)
-		return;
+		return false;
 
 	if (!cl.validsequence && !cls.nqdemoplayback)
-		return;
+		return false;
 
-	CL_ClearScene ();
+	return true;
+}
 
+static void CL_LinkEntityList(void)
+{
 	if (cls.nqdemoplayback) {
 		NQD_LinkEntities();
 	}
@@ -3724,6 +3742,30 @@ void CL_EmitEntities (void)
 	}
 
 	CL_UpdateTEnts();
+}
+
+// Builds the visedicts array for cl.time
+// Made up of: clients, packet_entities, nails, and tents
+void CL_EmitEntities(void)
+{
+	if (!CL_EmitEntitiesReady()) {
+		return;
+	}
+
+	CL_ClearScene();
+	CL_LinkEntityList();
+}
+
+// CSQC #301 addentities(mask&1): link engine entities without clearing the scene.
+// Clearing is the module's job (#300 clearscene); CL_ClearScene here would discard
+// entities already added with #302 addentity this frame.
+void CL_EmitEntitiesKeepScene(void)
+{
+	if (!CL_EmitEntitiesReady()) {
+		return;
+	}
+
+	CL_LinkEntityList();
 }
 
 unsigned int	mvd_fixangle;

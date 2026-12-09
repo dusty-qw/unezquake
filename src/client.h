@@ -508,6 +508,7 @@ typedef struct
 	char		downloadtempname[MAX_PATH];
 	char		downloadname[MAX_PATH];
 	int			downloadnumber;
+	qbool		downloadrequested;			///< a download command was sent, but the first block has not arrived yet
 	dltype_t	downloadtype;
 	int			downloadpercent;
 	int			downloadrate;
@@ -520,6 +521,7 @@ typedef struct
 
 #ifdef PROTOCOL_VERSION_FTE
 	unsigned int fteprotocolextensions; ///< the extensions we told the server that we support.
+	unsigned int fteprotocolextensions_offered; ///< offered on connect, or supported at playback start; serverdata leaves it
 #endif
 #ifdef PROTOCOL_VERSION_FTE2
 	unsigned int fteprotocolextensions2; ///< the extensions we told the server that we support.
@@ -994,6 +996,9 @@ void CL_Init (void);
 void CL_InitServerinfo (void);
 void CL_SetFullServerinfo(const char *info);
 void CL_ClearState (void);
+#ifdef PROTOCOL_VERSION_FTE
+unsigned int CL_SupportedFTEExtensions(void);
+#endif
 void CL_BeginServerConnect(void);
 void CL_Disconnect (void);
 void CL_Disconnect_f (void);
@@ -1135,6 +1140,7 @@ void CL_ParseServerMessage (void);
 void CL_EZCSQC_InitializeEntities(void);
 void CL_EZCSQC_PrepareParticleFrame(void);
 #endif
+void CL_ParseFTEPrecache(void);
 void CL_NewTranslation (int slot);
 qbool CL_Download_ValidateFilename(const char *filename);
 qbool CL_CheckOrDownloadFile(const char *filename);
@@ -1196,6 +1202,7 @@ void CL_InitEnts(void);
 void CL_AddEntity (entity_t *ent);
 void CL_ClearScene (void) ;
 void CL_AddParticleTrail(entity_t* ent, centity_t* cent, customlight_t* cst_lt, entity_state_t *state);
+int CL_EntityTrailEffect(int number);
 void CL_RocketLight(vec3_t origin, int lightkey, centity_t *cent, int coronakey, int *coronaslot, customlight_t *cst_lt);
 qbool CL_ScriptedEmitter(const entity_t *ent);
 qbool CL_RunModelEmitter(entity_t *ent, trailkey_t *key, int *frame, int *type);
@@ -1211,6 +1218,7 @@ void CL_DecayLights (void);
 void CL_SetSolidPlayers (int playernum);
 void CL_SetUpPlayerPrediction(qbool dopred);
 void CL_EmitEntities (void);
+void CL_EmitEntitiesKeepScene(void); // CSQC #301: link engine entities without clearing the scene
 void CL_ClearProjectiles (void);
 /* Base RD decoding and ownership; only selected after RD negotiation. */
 // Project retained RD state into the existing render/prediction interfaces, one entity at a time.

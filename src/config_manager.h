@@ -26,6 +26,8 @@ void ConfigManager_Init (void);
 void Config_QuitSave(void);
 void ResetBinds(void);
 void Cfg_ExecuteDefaultConfig(void);
+qbool Cfg_ExecuteModRC(void);
+void Cfg_ReloadForGameDir(void);
 void Cfg_GetConfigPath(char* path, size_t max_length, const char* name);
 // Caller frees the snapshot with Q_free; NULL means the backup failed.
 char *Config_CreateSnapshot(void);
