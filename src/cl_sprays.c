@@ -26,6 +26,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #include "r_texture.h"
 #include "qsound.h"
 #include "image.h"
+#include <math.h>
 
 cvar_t cl_spray_show = {"cl_spray_show", "0.5"};
 cvar_t cl_spray_debug = {"cl_spray_debug", "0"};
@@ -38,10 +39,12 @@ cvar_t cl_spray_preview_alpha = {"cl_spray_preview_alpha", "0.125"};
 cvar_t cl_spray_sound = {"cl_spray_sound", "builtin/spray.flac"};
 cvar_t cl_spray_reject_sound = {"cl_spray_reject_sound", "builtin/reject.flac"};
 
-// Client-local only: these decals are visual state, not network/protocol state.
-#define CL_MAX_SPRAYS 64
+#define CL_MAX_SPRAYS spraynet_max_placements
 #define CL_MAX_SPRAY_TEXTURES 64
-#define CL_MAX_SERVER_SPRAY_IMAGES 64
+// Active placements and the sender's image dictionary have independent lives.
+#define CL_MAX_SERVER_SPRAY_IMAGES (spraynet_max_placements + spraynet_cache_images)
+#define CL_MAX_SERVER_SPRAY_RECEIVES 64
+#define CL_MAX_COPLANAR_SURFACES 256
 #define CL_SPRAY_HASH_OFFSET 14695981039346656037ULL
 #define CL_SPRAY_HASH_PRIME 1099511628211ULL
 
@@ -58,6 +61,7 @@ cvar_t cl_spray_reject_sound = {"cl_spray_reject_sound", "builtin/reject.flac"};
 #define CL_SPRAY_UPLOAD_CHUNKS_PER_FRAME 2
 #define CL_SPRAY_RELIABLE_RESERVE 256
 #define CL_SPRAY_RECEIVE_BLOCK_BYTES 512
+#define CL_SPRAY_MAX_HALF_SIZE 512.0f
 
 typedef struct cl_spray_texture_s {
 	char name[MAX_QPATH];
@@ -92,7 +96,14 @@ typedef struct cl_spray_s {
 	char image_path[MAX_QPATH];
 	texture_ref texture;
 	int texture_index;
-	int upload_id;
+
+	// Authoritative server spray id (0 while an optimistic local spray is
+	// still awaiting spraynet_accept, or on servers without spray support).
+	int server_id;
+
+	// Short-lived local upload id while awaiting spraynet_accept/deny. Kept
+	// separate from server_id so local ids cannot collide with remote ids.
+	int local_upload_id;
 	unsigned long long hash;
 
 	// A spray is an oriented world-space quad. right/up are tangent to the
@@ -108,45 +119,49 @@ typedef struct cl_spray_s {
 	float alpha;
 } cl_spray_t;
 
-typedef struct cl_server_spray_image_s {
+// Per-map image storage. Eviction excludes active placements and the last
+// spraynet_cache_images distinct full transfers, independently of insertion age.
+typedef struct cl_server_spray_cache_s {
+	qbool active;
+	unsigned long long hash;
+	unsigned int order;
+	int width;
+	int height;
+	int byte_count;
+	byte *pixels;
+	texture_ref texture;
+	texture_ref texture_array;
+} cl_server_spray_cache_t;
+
+// In-flight receive state keyed by server spray id. Once pixels complete (or
+// are already cached), the entry only tracks redundant chunk skipping if needed
+// and never evicts cached textures from cl_server_spray_cache[].
+typedef struct cl_server_spray_receive_s {
 	qbool active;
 	qbool have_begin;
 	qbool silent;
-
-	// Complete entries are an image cache, not just receive buffers. MVDSV may
-	// later send only placement data if it knows this client has the hash.
 	qbool complete;
 	int id;
 	unsigned long long hash;
-
-	// Server-provided image dimensions and byte count are validated before
-	// chunks are accepted. The receive buffer is max-sized, but only byte_count
-	// bytes are meaningful for this image.
 	int width;
 	int height;
 	int byte_count;
 	int received;
+	int received_total;
 
 	// Demo/QTV hidden blocks can expose spray payload chunks out of order.
-	// Track which fixed-size ranges are present so playback can complete the
-	// image once all chunks arrive, without weakening live reliable parsing.
-	unsigned long long received_blocks[2];
+	// Track received byte ranges precisely so any chunk size or alignment works.
+	byte received_bitmap[(spraynet_max_bytes + 7) / 8];
 
 	vec3_t origin;
 	vec3_t right;
 	vec3_t up;
 	float half_width;
 	float half_height;
-
-	// Alpha is placement metadata from the sprayer, not part of image identity.
 	float alpha;
 
-	// Server-provided sprays arrive as raw RGBA. Keep the pixels until the full
-	// image is assembled and uploaded to the renderer/cache.
-	byte pixels[spraynet_max_bytes];
-	texture_ref texture;
-	texture_ref texture_array;
-} cl_server_spray_image_t;
+	byte *pixels;
+} cl_server_spray_receive_t;
 
 typedef struct cl_spray_upload_s {
 	qbool active;
@@ -156,8 +171,8 @@ typedef struct cl_spray_upload_s {
 	// The server accepts placement first, then says whether it still needs the
 	// RGBA payload. False means it already has this hash cached.
 	qbool send_pixels;
+	qbool pending;
 	int id;
-	int placed_index;
 	int offset;
 	unsigned long long hash;
 
@@ -176,13 +191,27 @@ typedef struct cl_spray_upload_s {
 	float alpha;
 } cl_spray_upload_t;
 
+typedef struct {
+	qbool valid;
+	vec3_t center;
+	vec3_t mins;
+	vec3_t maxs;
+} cl_spray_surface_info_t;
+
 static cl_spray_t cl_sprays[CL_MAX_SPRAYS];
+static cl_spray_t cl_spray_pending;
 static cl_spray_texture_t cl_spray_textures[CL_MAX_SPRAY_TEXTURES];
-static cl_server_spray_image_t cl_server_spray_images[CL_MAX_SERVER_SPRAY_IMAGES];
+static cl_server_spray_cache_t cl_server_spray_cache[CL_MAX_SERVER_SPRAY_IMAGES];
+static cl_server_spray_receive_t cl_server_spray_receives[CL_MAX_SERVER_SPRAY_RECEIVES];
 static cl_spray_upload_t cl_spray_upload;
 static int cl_spray_texture_count;
 static int cl_spray_next;
 static int cl_spray_upload_next_id = 1;
+static unsigned int cl_server_spray_cache_order;
+static unsigned long long cl_spray_recent_hashes[spraynet_cache_images];
+static int cl_spray_recent_hash_count;
+static cl_spray_surface_info_t *cl_spray_surface_info;
+static model_t *cl_spray_geometry_world;
 static qbool cl_spray_preview_active;
 static char cl_spray_preview_image_path[MAX_QPATH];
 static model_t *cl_spray_worldmodel;
@@ -195,8 +224,11 @@ static char cl_spray_reject_sfx_name[MAX_QPATH];
 static void CL_SprayCancelUpload(void);
 static void CL_SprayClearServerImageCache(qbool preserve_incomplete);
 static void CL_SprayPlayRejectSound(void);
+static void CL_SprayClearGeometryCache(void);
+static void CL_SprayTryCommitPending(void);
 static cl_spray_texture_t *CL_SprayTextureCacheForName(const char *filename);
 static cl_spray_texture_t *CL_SprayTextureCacheForHash(unsigned long long hash);
+static cl_server_spray_cache_t *CL_SprayServerCacheForHash(unsigned long long hash);
 void FS_EnumerateFiles(char *match, int (*func)(char *, int, void *), void *parm);
 
 #ifdef RENDERER_OPTION_MODERN_OPENGL
@@ -221,14 +253,20 @@ static unsigned long long CL_SprayHashBytes(const byte *pixels, int width, int h
 {
 	unsigned long long hash = CL_SPRAY_HASH_OFFSET;
 	int i;
-	unsigned int dimensions[2];
+	byte dimensions[8];
 
 	// FNV-1a is used only as a fast image cache key. The server verifies the
 	// uploaded bytes match the claimed hash, but this is not a security hash.
-	dimensions[0] = (unsigned int)width;
-	dimensions[1] = (unsigned int)height;
+	dimensions[0] = (byte)(width & 0xff);
+	dimensions[1] = (byte)((width >> 8) & 0xff);
+	dimensions[2] = (byte)((width >> 16) & 0xff);
+	dimensions[3] = (byte)((width >> 24) & 0xff);
+	dimensions[4] = (byte)(height & 0xff);
+	dimensions[5] = (byte)((height >> 8) & 0xff);
+	dimensions[6] = (byte)((height >> 16) & 0xff);
+	dimensions[7] = (byte)((height >> 24) & 0xff);
 	for (i = 0; i < (int)sizeof(dimensions); ++i) {
-		hash ^= ((byte *)dimensions)[i];
+		hash ^= dimensions[i];
 		hash *= CL_SPRAY_HASH_PRIME;
 	}
 	for (i = 0; i < byte_count; ++i) {
@@ -257,48 +295,79 @@ static qbool CL_SprayValidImageSize(int width, int height, int byte_count)
 	return width > 0 && height > 0 && width <= spraynet_max_width && height <= spraynet_max_height && byte_count == width * height * spraynet_bpp;
 }
 
-static int CL_SprayReceiveBlockCount(int byte_count)
+static qbool CL_SprayValidVec3(const vec3_t v)
 {
-	// The protocol caps sprays at 128x128 RGBA, so two 64-bit masks cover every
-	// 512-byte range in the largest possible payload.
-	return (byte_count + CL_SPRAY_RECEIVE_BLOCK_BYTES - 1) / CL_SPRAY_RECEIVE_BLOCK_BYTES;
+	return isfinite(v[0]) && isfinite(v[1]) && isfinite(v[2]);
 }
 
-static qbool CL_SprayReceiveBlockMarked(const cl_server_spray_image_t *image, int block)
+static qbool CL_SprayValidHalfSize(float half_size)
 {
-	if (block < 0 || block >= CL_SprayReceiveBlockCount(image->byte_count)) {
-		return false;
-	}
-	return (image->received_blocks[block / 64] & (1ULL << (block % 64))) != 0;
+	return isfinite(half_size) && half_size > 0 && half_size <= CL_SPRAY_MAX_HALF_SIZE;
 }
 
-static void CL_SprayMarkReceivedBytes(cl_server_spray_image_t *image, int offset, int len)
+static qbool CL_SprayValidAlpha(float alpha)
 {
-	int first = offset / CL_SPRAY_RECEIVE_BLOCK_BYTES;
-	int last = (offset + len - 1) / CL_SPRAY_RECEIVE_BLOCK_BYTES;
-	int block;
+	return isfinite(alpha) && alpha >= 0 && alpha <= 1;
+}
 
-	// Chunks are currently aligned to this block size, but marking the covered
-	// range keeps the bookkeeping correct if that ever changes.
-	for (block = first; block <= last; ++block) {
-		if (block >= 0 && block < CL_SprayReceiveBlockCount(image->byte_count)) {
-			image->received_blocks[block / 64] |= 1ULL << (block % 64);
+static void CL_SprayMarkReceivedBytes(cl_server_spray_receive_t *recv, int offset, int len)
+{
+	int end = offset + len;
+	int pos = offset;
+
+	// Mark full bytes in the bitmap quickly when aligned; handle edge bits
+	// individually so arbitrary chunk sizes and offsets are tracked accurately.
+	while (pos < end && (pos & 7)) {
+		byte mask = (byte)(1u << (pos & 7));
+
+		if (!(recv->received_bitmap[pos >> 3] & mask)) {
+			recv->received_bitmap[pos >> 3] |= mask;
+			++recv->received_total;
 		}
+		++pos;
+	}
+	while (pos + 8 <= end) {
+		byte prev = recv->received_bitmap[pos >> 3];
+
+		if (prev != 0xff) {
+			int bit;
+
+			for (bit = 0; bit < 8; ++bit) {
+				if (!(prev & (1u << bit))) {
+					++recv->received_total;
+				}
+			}
+			recv->received_bitmap[pos >> 3] = 0xff;
+		}
+		pos += 8;
+	}
+	while (pos < end) {
+		byte mask = (byte)(1u << (pos & 7));
+
+		if (!(recv->received_bitmap[pos >> 3] & mask)) {
+			recv->received_bitmap[pos >> 3] |= mask;
+			++recv->received_total;
+		}
+		++pos;
 	}
 }
 
-static void CL_SprayUpdateContiguousReceive(cl_server_spray_image_t *image)
+static void CL_SprayUpdateContiguousReceive(cl_server_spray_receive_t *recv)
 {
-	// Advance the ordered frontier over any blocks that arrived early. The hash
-	// check still gates final use of the reconstructed image.
-	while (image->received < image->byte_count) {
-		int block = image->received / CL_SPRAY_RECEIVE_BLOCK_BYTES;
-		int next = min((block + 1) * CL_SPRAY_RECEIVE_BLOCK_BYTES, image->byte_count);
-
-		if (!CL_SprayReceiveBlockMarked(image, block)) {
+	while (recv->received < recv->byte_count && (recv->received & 7)) {
+		if (!(recv->received_bitmap[recv->received >> 3] & (1u << (recv->received & 7)))) {
 			return;
 		}
-		image->received = next;
+		++recv->received;
+	}
+	while (recv->received + 8 <= recv->byte_count && recv->received_bitmap[recv->received >> 3] == 0xff) {
+		recv->received += 8;
+	}
+	while (recv->received < recv->byte_count) {
+		if (!(recv->received_bitmap[recv->received >> 3] & (1u << (recv->received & 7)))) {
+			return;
+		}
+		++recv->received;
 	}
 }
 
@@ -492,16 +561,18 @@ static unsigned long long CL_SprayMSGReadHash(void)
 
 // Network sprays are sent as raw RGBA bytes, not as image files. Upload a copy
 // because R_LoadTexturePixels may premultiply/gamma-adjust the buffer in place.
-static texture_ref CL_SprayTextureFromPixels(int id, byte *pixels, int width, int height, int byte_count, texture_ref *texture_array)
+static texture_ref CL_SprayTextureFromPixels(unsigned long long hash, byte *pixels, int width, int height, int byte_count, texture_ref *texture_array)
 {
 	byte *upload_pixels;
 	texture_ref texture;
+	char key[64];
 
 	*texture_array = null_texture_reference;
+	snprintf(key, sizeof(key), "%08x%08x", (unsigned int)(hash >> 32), (unsigned int)(hash & 0xffffffffULL));
 
 	upload_pixels = (byte *) Q_malloc(byte_count);
 	memcpy(upload_pixels, pixels, byte_count);
-	texture = R_LoadTexturePixels(upload_pixels, va("server-spray:%d", id), width, height, TEX_ALPHA | TEX_PREMUL_ALPHA | TEX_NOSCALE | TEX_NO_TEXTUREMODE);
+	texture = R_LoadTexturePixels(upload_pixels, va("server-spray:%s", key), width, height, TEX_ALPHA | TEX_PREMUL_ALPHA | TEX_NOSCALE | TEX_NO_TEXTUREMODE);
 	Q_free(upload_pixels);
 	if (!R_TextureReferenceIsValid(texture)) {
 		return null_texture_reference;
@@ -510,12 +581,16 @@ static texture_ref CL_SprayTextureFromPixels(int id, byte *pixels, int width, in
 
 #ifdef RENDERER_OPTION_MODERN_OPENGL
 	if (R_UseModernOpenGL()) {
-		*texture_array = R_CreateTextureArray(va("server-spray-array:%d", id), width, height, 1, TEX_ALPHA | TEX_PREMUL_ALPHA | TEX_NOSCALE | TEX_NO_TEXTUREMODE);
+		*texture_array = R_CreateTextureArray(va("server-spray-array:%s", key), width, height, 1, TEX_ALPHA | TEX_PREMUL_ALPHA | TEX_NOSCALE | TEX_NO_TEXTUREMODE);
 		if (R_TextureReferenceIsValid(*texture_array)) {
 			GL_AddTextureToArray(*texture_array, 0, texture, false);
 			renderer.TextureSetFiltering(*texture_array, texture_minification_linear, texture_magnification_linear);
+			// The 2D staging texture is no longer referenced once copied into the array.
+			R_DeleteTexture(&texture);
 			return *texture_array;
 		}
+		R_DeleteTexture(&texture);
+		return null_texture_reference;
 	}
 #endif
 
@@ -590,6 +665,7 @@ static texture_ref CL_SprayCacheTexture(cl_spray_texture_t *cached, int *texture
 static void CL_SprayClearPlaced(void)
 {
 	memset(cl_sprays, 0, sizeof(cl_sprays));
+	memset(&cl_spray_pending, 0, sizeof(cl_spray_pending));
 	CL_SprayCancelUpload();
 	cl_spray_preview_active = false;
 	cl_spray_preview_image_path[0] = '\0';
@@ -704,19 +780,18 @@ static texture_ref CL_SprayTextureForPath(const char *filename, int *texture_ind
 		return null_texture_reference;
 	}
 
-	cached = &cl_spray_textures[cl_spray_texture_count++];
+	cached = &cl_spray_textures[cl_spray_texture_count];
 	memset(cached, 0, sizeof(*cached));
 	strlcpy(cached->name, filename, sizeof(cached->name));
-	if (cl_spray_debug.value) {
-		Con_Printf("spray debug: image cache add name=\"%s\" slot=%d\n", filename, cl_spray_texture_count - 1);
-	}
 
 	{
 		texture_ref texture = CL_SprayCacheTexture(cached, texture_index, quiet);
 
 		if (R_TextureReferenceIsValid(texture)) {
+			++cl_spray_texture_count;
 			if (cl_spray_debug.value) {
-				Con_Printf("spray debug: image cache ready name=\"%s\" size=%dx%d\n", filename, cached->width, cached->height);
+				Con_Printf("spray debug: image cache add name=\"%s\" slot=%d size=%dx%d\n",
+						filename, cl_spray_texture_count - 1, cached->width, cached->height);
 			}
 			if (width) {
 				*width = cached->width;
@@ -724,6 +799,18 @@ static texture_ref CL_SprayTextureForPath(const char *filename, int *texture_ind
 			if (height) {
 				*height = cached->height;
 			}
+		}
+		else {
+			if (cached->pixels) {
+				Q_free(cached->pixels);
+			}
+			if (R_TextureReferenceIsValid(cached->texture_array)) {
+				R_DeleteTextureArray(&cached->texture_array);
+			}
+			if (R_TextureReferenceIsValid(cached->texture)) {
+				R_DeleteTexture(&cached->texture);
+			}
+			memset(cached, 0, sizeof(*cached));
 		}
 		return texture;
 	}
@@ -740,6 +827,7 @@ static int CL_SprayPreloadFile(char *name, int size, void *parm)
 	char stripped[MAX_QPATH];
 	cl_spray_preload_t *preload = (cl_spray_preload_t *)parm;
 	cl_spray_texture_t *cached;
+	qbool is_new = false;
 
 	(void)size;
 
@@ -751,21 +839,29 @@ static int CL_SprayPreloadFile(char *name, int size, void *parm)
 			return 1;
 		}
 
-		cached = &cl_spray_textures[cl_spray_texture_count++];
+		cached = &cl_spray_textures[cl_spray_texture_count];
 		memset(cached, 0, sizeof(*cached));
 		strlcpy(cached->name, filename, sizeof(cached->name));
-		if (cl_spray_debug.value) {
-			Con_Printf("spray debug: image cache add name=\"%s\" slot=%d\n", filename, cl_spray_texture_count - 1);
-		}
+		is_new = true;
 	}
 
 	if (!cached->pixels) {
 		int width, height, byte_count;
 		byte *pixels = CL_SprayLoadNormalizedPixels(cached->name, &width, &height, &byte_count, true);
 		if (!pixels) {
+			if (is_new) {
+				memset(cached, 0, sizeof(*cached));
+			}
 			return 1;
 		}
 		CL_SprayCacheSetPixels(cached, pixels, width, height, byte_count);
+	}
+
+	if (is_new) {
+		++cl_spray_texture_count;
+		if (cl_spray_debug.value) {
+			Con_Printf("spray debug: image cache add name=\"%s\" slot=%d\n", filename, cl_spray_texture_count - 1);
+		}
 	}
 
 	if (cl_spray_debug.value) {
@@ -830,50 +926,53 @@ void CL_SpraysRefreshRendererTextures(void)
 		}
 	}
 
-	// Received images also survive renderer reloads. Rebuild them from their
-	// verified network pixels, or from the matching local image for the sender's
-	// metadata-only echo, then reconnect placed decals to the new references.
+	// Received images also survive renderer reloads. Each hash-keyed cache entry
+	// retains its verified RGBA pixels (unless backed by a local file cache entry).
 	for (i = 0; i < CL_MAX_SERVER_SPRAY_IMAGES; ++i) {
-		cl_server_spray_image_t *image = &cl_server_spray_images[i];
+		cl_server_spray_cache_t *entry = &cl_server_spray_cache[i];
 		cl_spray_texture_t *local_cached;
 
-		if (!image->active || !image->complete) {
+		if (!entry->active) {
 			continue;
 		}
 
-		local_cached = CL_SprayTextureCacheForHash(image->hash);
+		local_cached = CL_SprayTextureCacheForHash(entry->hash);
 		if (local_cached) {
 			int texture_index;
-			image->texture = CL_SprayCacheTexture(local_cached, &texture_index, true);
+			entry->texture = CL_SprayCacheTexture(local_cached, &texture_index, true);
+			entry->texture_array = null_texture_reference;
 		}
-		else {
-			image->texture = CL_SprayTextureFromPixels(image->id, image->pixels,
-					image->width, image->height, image->byte_count, &image->texture_array);
+		else if (entry->pixels && entry->byte_count > 0) {
+			entry->texture = CL_SprayTextureFromPixels(entry->hash, entry->pixels,
+					entry->width, entry->height, entry->byte_count, &entry->texture_array);
 		}
 	}
 
 	for (i = 0; i < CL_MAX_SPRAYS; ++i) {
-		int j;
-		qbool resolved = false;
+		cl_server_spray_cache_t *server_cached;
+		cl_spray_texture_t *local_cached;
 
-		if (!cl_sprays[i].active) {
+		if (!cl_sprays[i].active || !cl_sprays[i].hash) {
 			continue;
 		}
-		for (j = 0; j < CL_MAX_SERVER_SPRAY_IMAGES; ++j) {
-			if (cl_server_spray_images[j].active && cl_server_spray_images[j].complete
-					&& cl_server_spray_images[j].id == cl_sprays[i].upload_id) {
-				cl_sprays[i].texture = cl_server_spray_images[j].texture;
-				resolved = true;
-				break;
-			}
-		}
-		if (!resolved && cl_sprays[i].hash) {
-			cl_spray_texture_t *cached = CL_SprayTextureCacheForHash(cl_sprays[i].hash);
 
-			if (cached) {
-				int texture_index;
-				cl_sprays[i].texture = CL_SprayCacheTexture(cached, &texture_index, true);
-			}
+		server_cached = CL_SprayServerCacheForHash(cl_sprays[i].hash);
+		if (server_cached && R_TextureReferenceIsValid(server_cached->texture)) {
+			cl_sprays[i].texture = server_cached->texture;
+			continue;
+		}
+
+		local_cached = CL_SprayTextureCacheForHash(cl_sprays[i].hash);
+		if (local_cached) {
+			int texture_index;
+			cl_sprays[i].texture = CL_SprayCacheTexture(local_cached, &texture_index, true);
+		}
+	}
+	if (cl_spray_pending.active) {
+		cl_spray_texture_t *cached = CL_SprayTextureCacheForHash(cl_spray_pending.hash);
+		if (cached) {
+			int texture_index;
+			cl_spray_pending.texture = CL_SprayCacheTexture(cached, &texture_index, true);
 		}
 	}
 
@@ -894,12 +993,13 @@ void CL_SpraysInvalidateRendererTextures(void)
 		cl_spray_textures[i].texture_array = null_texture_reference;
 	}
 	for (i = 0; i < CL_MAX_SERVER_SPRAY_IMAGES; ++i) {
-		cl_server_spray_images[i].texture = null_texture_reference;
-		cl_server_spray_images[i].texture_array = null_texture_reference;
+		cl_server_spray_cache[i].texture = null_texture_reference;
+		cl_server_spray_cache[i].texture_array = null_texture_reference;
 	}
 	for (i = 0; i < CL_MAX_SPRAYS; ++i) {
 		cl_sprays[i].texture = null_texture_reference;
 	}
+	cl_spray_pending.texture = null_texture_reference;
 }
 
 // Find a named local texture entry after CL_SprayTextureForPath has created it.
@@ -989,23 +1089,20 @@ static void CL_SprayViewAxis(vec3_t normal, vec3_t right, vec3_t up)
 	}
 }
 
-// Strict point-in-polygon test for the actual BSP render face. Texture extents
-// are not enough: they can accept points beyond clipped polygon edges, which
-// would let a spray float outside the visible surface.
-static qbool CL_SprayPointOnSurface(msurface_t *surf, vec3_t point)
+// A visual wall/floor can be split into multiple coplanar BSP faces. Gather
+// the nearby coplanar faces once per placement query so grid/edge checks do not
+// rescan every surface in the map.
+typedef struct cl_spray_coplanar_set_s {
+	msurface_t *surfaces[CL_MAX_COPLANAR_SURFACES];
+	vec3_t centers[CL_MAX_COPLANAR_SURFACES];
+	int count;
+} cl_spray_coplanar_set_t;
+
+static void CL_SpraySurfaceCentroid(msurface_t *surf, vec3_t center)
 {
 	int i;
-	vec3_t normal;
-	vec3_t center;
 
-	if (!cl.worldmodel || surf->numedges < 3) {
-		return false;
-	}
-
-	CL_SpraySurfaceNormal(surf, normal);
 	VectorClear(center);
-
-	// Use the polygon centroid to determine the inside side of each edge.
 	for (i = 0; i < surf->numedges; ++i) {
 		int edge_index = cl.worldmodel->surfedges[surf->firstedge + i];
 		medge_t *edge = &cl.worldmodel->edges[abs(edge_index)];
@@ -1014,6 +1111,61 @@ static qbool CL_SprayPointOnSurface(msurface_t *surf, vec3_t point)
 		VectorAdd(center, vertex->position, center);
 	}
 	VectorScale(center, 1.0f / surf->numedges, center);
+}
+
+static void CL_SprayClearGeometryCache(void)
+{
+	if (cl_spray_surface_info) {
+		Q_free(cl_spray_surface_info);
+		cl_spray_surface_info = NULL;
+	}
+	cl_spray_geometry_world = NULL;
+}
+
+static cl_spray_surface_info_t *CL_SpraySurfaceInfo(msurface_t *surf)
+{
+	cl_spray_surface_info_t *info;
+	int i, j;
+
+	if (cl_spray_geometry_world != cl.worldmodel) {
+		CL_SprayClearGeometryCache();
+		cl_spray_surface_info = Q_calloc(cl.worldmodel->numsurfaces, sizeof(*cl_spray_surface_info));
+		cl_spray_geometry_world = cl.worldmodel;
+	}
+	info = &cl_spray_surface_info[surf - cl.worldmodel->surfaces];
+	if (!info->valid) {
+		CL_SpraySurfaceCentroid(surf, info->center);
+		for (j = 0; j < 3; ++j) {
+			info->mins[j] = 999999.0f;
+			info->maxs[j] = -999999.0f;
+		}
+		for (i = 0; i < surf->numedges; ++i) {
+			int edge_index = cl.worldmodel->surfedges[surf->firstedge + i];
+			medge_t *edge = &cl.worldmodel->edges[abs(edge_index)];
+			mvertex_t *vertex = &cl.worldmodel->vertexes[edge_index >= 0 ? edge->v[0] : edge->v[1]];
+			for (j = 0; j < 3; ++j) {
+				info->mins[j] = min(info->mins[j], vertex->position[j]);
+				info->maxs[j] = max(info->maxs[j], vertex->position[j]);
+			}
+		}
+		info->valid = true;
+	}
+	return info;
+}
+
+// Strict point-in-polygon test for the actual BSP render face. Texture extents
+// are not enough: they can accept points beyond clipped polygon edges, which
+// would let a spray float outside the visible surface.
+static qbool CL_SprayPointOnSurfaceWithCenter(msurface_t *surf, const vec3_t center, vec3_t point)
+{
+	int i;
+	vec3_t normal;
+
+	if (!cl.worldmodel || surf->numedges < 3) {
+		return false;
+	}
+
+	CL_SpraySurfaceNormal(surf, normal);
 
 	// Convex BSP faces should have every inside point on the same side of every
 	// directed edge as the centroid. The small tolerance prevents edge flicker.
@@ -1046,37 +1198,106 @@ static qbool CL_SprayPointOnSurface(msurface_t *surf, vec3_t point)
 	return true;
 }
 
-// A visual wall/floor can be split into multiple coplanar BSP faces. Treat
-// adjacent faces as one valid spray area, while still rejecting sky/turb/sprite
-// surfaces and anything not on the same plane.
-static qbool CL_SprayPointOnCoplanarSurface(vec3_t point, vec3_t normal)
+static qbool CL_SprayPointOnSurface(msurface_t *surf, vec3_t point)
 {
-	int i;
-
-	if (!cl.worldmodel) {
+	if (!cl.worldmodel || surf->numedges < 3) {
 		return false;
 	}
 
-	for (i = cl.worldmodel->firstmodelsurface; i < cl.worldmodel->firstmodelsurface + cl.worldmodel->nummodelsurfaces; ++i) {
-		msurface_t *surf = &cl.worldmodel->surfaces[i];
-		vec3_t surf_normal;
-		float dist;
+	return CL_SprayPointOnSurfaceWithCenter(surf, CL_SpraySurfaceInfo(surf)->center, point);
+}
 
-		if ((surf->flags & (SURF_DRAWSKY | SURF_DRAWTURB | SURF_DRAWSPRITE)) || !surf->texinfo) {
+// Traverse only BSP nodes intersecting the query box. Bounds and centroids
+// are cached lazily for the map, including across consecutive preview frames.
+static void CL_SprayCollectCoplanarRecursive(cl_spray_coplanar_set_t *set, mnode_t *node, vec3_t origin, vec3_t normal, vec3_t mins, vec3_t maxs, float radius)
+{
+	unsigned int i;
+	float dist, extent;
+	int j;
+
+	if (!node || node->contents < 0) {
+		return;
+	}
+	for (j = 0; j < 3; ++j) {
+		if (node->minmaxs[j + 3] < mins[j] || node->minmaxs[j] > maxs[j]) {
+			return;
+		}
+	}
+	dist = PlaneDiff(origin, node->plane);
+	extent = radius * (fabs(node->plane->normal[0]) + fabs(node->plane->normal[1]) + fabs(node->plane->normal[2]));
+	if (dist > extent) {
+		CL_SprayCollectCoplanarRecursive(set, node->children[0], origin, normal, mins, maxs, radius);
+		return;
+	}
+	if (dist < -extent) {
+		CL_SprayCollectCoplanarRecursive(set, node->children[1], origin, normal, mins, maxs, radius);
+		return;
+	}
+	for (i = 0; i < node->numsurfaces; ++i) {
+		msurface_t *surf = &cl.worldmodel->surfaces[node->firstsurface + i];
+		cl_spray_surface_info_t *info;
+		vec3_t surf_normal;
+		float surf_dist;
+
+		if ((surf->flags & (SURF_DRAWSKY | SURF_DRAWTURB | SURF_DRAWSPRITE)) || !surf->texinfo || surf->numedges < 3) {
 			continue;
 		}
-
 		CL_SpraySurfaceNormal(surf, surf_normal);
 		if (DotProduct(surf_normal, normal) < CL_SPRAY_PLANE_EPSILON) {
 			continue;
 		}
+		surf_dist = surf->flags & SURF_PLANEBACK ? -surf->plane->dist : surf->plane->dist;
+		if (fabs(DotProduct(origin, normal) - surf_dist) > CL_SPRAY_SURFACE_EPSILON) {
+			continue;
+		}
+		info = CL_SpraySurfaceInfo(surf);
+		if (info->maxs[0] < mins[0] || info->mins[0] > maxs[0]
+			|| info->maxs[1] < mins[1] || info->mins[1] > maxs[1]
+			|| info->maxs[2] < mins[2] || info->mins[2] > maxs[2]) {
+			continue;
+		}
+		if (set->count < CL_MAX_COPLANAR_SURFACES) {
+			set->surfaces[set->count] = surf;
+			VectorCopy(info->center, set->centers[set->count]);
+			++set->count;
+		}
+	}
+	CL_SprayCollectCoplanarRecursive(set, node->children[0], origin, normal, mins, maxs, radius);
+	CL_SprayCollectCoplanarRecursive(set, node->children[1], origin, normal, mins, maxs, radius);
+}
 
+static void CL_SprayCollectCoplanarSurfaces(cl_spray_coplanar_set_t *set, vec3_t origin, vec3_t normal, float search_radius)
+{
+	vec3_t mins, maxs;
+	int j;
+
+	set->count = 0;
+	if (!cl.worldmodel || !cl.worldmodel->nodes) {
+		return;
+	}
+	for (j = 0; j < 3; ++j) {
+		mins[j] = origin[j] - search_radius;
+		maxs[j] = origin[j] + search_radius;
+	}
+	CL_SprayCollectCoplanarRecursive(set, cl.worldmodel->nodes + cl.worldmodel->firstnode, origin, normal, mins, maxs, search_radius);
+}
+
+static qbool CL_SprayPointOnCoplanarSet(const cl_spray_coplanar_set_t *set, vec3_t point)
+{
+	int i;
+
+	for (i = 0; i < set->count; ++i) {
+		msurface_t *surf = set->surfaces[i];
+		vec3_t surf_normal;
+		float dist;
+
+		CL_SpraySurfaceNormal(surf, surf_normal);
 		dist = fabs(DotProduct(point, surf_normal) - (surf->flags & SURF_PLANEBACK ? -surf->plane->dist : surf->plane->dist));
 		if (dist > CL_SPRAY_SURFACE_EPSILON) {
 			continue;
 		}
 
-		if (CL_SprayPointOnSurface(surf, point)) {
+		if (CL_SprayPointOnSurfaceWithCenter(surf, set->centers[i], point)) {
 			return true;
 		}
 	}
@@ -1086,7 +1307,7 @@ static qbool CL_SprayPointOnCoplanarSurface(vec3_t point, vec3_t normal)
 
 // Sample the full decal footprint, not just corners. This catches narrow gaps
 // and clipped geometry that would otherwise leave a floating section.
-static qbool CL_SprayPointFits(vec3_t point, vec3_t normal, vec3_t right, vec3_t up, float half_width, float half_height)
+static qbool CL_SprayPointFits(const cl_spray_coplanar_set_t *set, vec3_t point, vec3_t right, vec3_t up, float half_width, float half_height)
 {
 	int x, y;
 
@@ -1098,7 +1319,7 @@ static qbool CL_SprayPointFits(vec3_t point, vec3_t normal, vec3_t right, vec3_t
 			// catches small clipped holes and BSP splits inside the decal area.
 			VectorMA(point, x * half_width / 4.0f, right, test);
 			VectorMA(test, y * half_height / 4.0f, up, test);
-			if (!CL_SprayPointOnCoplanarSurface(test, normal)) {
+			if (!CL_SprayPointOnCoplanarSet(set, test)) {
 				return false;
 			}
 		}
@@ -1109,7 +1330,7 @@ static qbool CL_SprayPointFits(vec3_t point, vec3_t normal, vec3_t right, vec3_t
 
 // After shifting near an edge, verify the whole perimeter still sits on the
 // coplanar surface set before accepting the placement.
-static qbool CL_SprayEdgeFits(vec3_t point, vec3_t normal, vec3_t right, vec3_t up, float half_width, float half_height)
+static qbool CL_SprayEdgeFits(const cl_spray_coplanar_set_t *set, vec3_t point, vec3_t right, vec3_t up, float half_width, float half_height)
 {
 	int i;
 
@@ -1120,25 +1341,25 @@ static qbool CL_SprayEdgeFits(vec3_t point, vec3_t normal, vec3_t right, vec3_t 
 
 		VectorMA(point, -half_width, right, test);
 		VectorMA(test, vertical_offset, up, test);
-		if (!CL_SprayPointOnCoplanarSurface(test, normal)) {
+		if (!CL_SprayPointOnCoplanarSet(set, test)) {
 			return false;
 		}
 
 		VectorMA(point, half_width, right, test);
 		VectorMA(test, vertical_offset, up, test);
-		if (!CL_SprayPointOnCoplanarSurface(test, normal)) {
+		if (!CL_SprayPointOnCoplanarSet(set, test)) {
 			return false;
 		}
 
 		VectorMA(point, -half_height, up, test);
 		VectorMA(test, horizontal_offset, right, test);
-		if (!CL_SprayPointOnCoplanarSurface(test, normal)) {
+		if (!CL_SprayPointOnCoplanarSet(set, test)) {
 			return false;
 		}
 
 		VectorMA(point, half_height, up, test);
 		VectorMA(test, horizontal_offset, right, test);
-		if (!CL_SprayPointOnCoplanarSurface(test, normal)) {
+		if (!CL_SprayPointOnCoplanarSet(set, test)) {
 			return false;
 		}
 	}
@@ -1148,7 +1369,7 @@ static qbool CL_SprayEdgeFits(vec3_t point, vec3_t normal, vec3_t right, vec3_t 
 
 // Walk from the desired center in one tangent direction until the connected
 // coplanar surface ends. This supports clamping placement against nearby edges.
-static float CL_SprayMeasureDirection(vec3_t point, vec3_t normal, vec3_t dir, float max_distance)
+static float CL_SprayMeasureDirection(const cl_spray_coplanar_set_t *set, vec3_t point, vec3_t dir, float max_distance)
 {
 	float distance;
 	float last_good = 0;
@@ -1157,7 +1378,7 @@ static float CL_SprayMeasureDirection(vec3_t point, vec3_t normal, vec3_t dir, f
 		vec3_t test;
 
 		VectorMA(point, distance, dir, test);
-		if (!CL_SprayPointOnCoplanarSurface(test, normal)) {
+		if (!CL_SprayPointOnCoplanarSet(set, test)) {
 			break;
 		}
 		last_good = distance;
@@ -1168,7 +1389,7 @@ static float CL_SprayMeasureDirection(vec3_t point, vec3_t normal, vec3_t dir, f
 
 // If the player points near an edge, slide the spray center just enough to fit
 // locally. If the local area is truly too small, report failure to the caller.
-static qbool CL_SprayShiftIntoBounds(vec3_t point, vec3_t normal, vec3_t right, vec3_t up, float half_width, float half_height)
+static qbool CL_SprayShiftIntoBounds(const cl_spray_coplanar_set_t *set, vec3_t point, vec3_t right, vec3_t up, float half_width, float half_height)
 {
 	float left, right_extent, down, up_extent;
 	float shift_right = 0;
@@ -1178,10 +1399,10 @@ static qbool CL_SprayShiftIntoBounds(vec3_t point, vec3_t normal, vec3_t right, 
 	VectorNegate(right, inv_right);
 	VectorNegate(up, inv_up);
 
-	left = CL_SprayMeasureDirection(point, normal, inv_right, half_width * 4);
-	right_extent = CL_SprayMeasureDirection(point, normal, right, half_width * 4);
-	down = CL_SprayMeasureDirection(point, normal, inv_up, half_height * 4);
-	up_extent = CL_SprayMeasureDirection(point, normal, up, half_height * 4);
+	left = CL_SprayMeasureDirection(set, point, inv_right, half_width * 4);
+	right_extent = CL_SprayMeasureDirection(set, point, right, half_width * 4);
+	down = CL_SprayMeasureDirection(set, point, inv_up, half_height * 4);
+	up_extent = CL_SprayMeasureDirection(set, point, up, half_height * 4);
 
 	// If the connected area is smaller than the full decal in either axis,
 	// shifting cannot make it fit.
@@ -1208,26 +1429,32 @@ static qbool CL_SprayShiftIntoBounds(vec3_t point, vec3_t normal, vec3_t right, 
 
 	// Measurement is axis-aligned, so finish with a perimeter check before
 	// trusting the shifted center.
-	return CL_SprayEdgeFits(point, normal, right, up, half_width, half_height);
+	return CL_SprayEdgeFits(set, point, right, up, half_width, half_height);
 }
 
-// The trace hits collision hulls, but decals must attach to visible world
-// geometry. Find the render face under the hit point whose plane and polygon
-// match the trace result.
-static msurface_t *CL_SprayFindSurface(vec3_t point, vec3_t trace_normal)
+static void CL_SprayFindSurfaceRecursive(mnode_t *node, vec3_t point, vec3_t trace_normal, msurface_t **best, float *best_dist)
 {
-	int i;
-	msurface_t *best = NULL;
-	float best_dist = CL_SPRAY_SURFACE_EPSILON;
+	float dist;
+	unsigned int i;
 
-	if (!cl.worldmodel) {
-		return NULL;
+	if (!node || node->contents < 0) {
+		return;
 	}
 
-	for (i = cl.worldmodel->firstmodelsurface; i < cl.worldmodel->firstmodelsurface + cl.worldmodel->nummodelsurfaces; ++i) {
-		msurface_t *surf = &cl.worldmodel->surfaces[i];
+	dist = PlaneDiff(point, node->plane);
+	if (dist > CL_SPRAY_SURFACE_EPSILON) {
+		CL_SprayFindSurfaceRecursive(node->children[0], point, trace_normal, best, best_dist);
+		return;
+	}
+	if (dist < -CL_SPRAY_SURFACE_EPSILON) {
+		CL_SprayFindSurfaceRecursive(node->children[1], point, trace_normal, best, best_dist);
+		return;
+	}
+
+	for (i = 0; i < node->numsurfaces; ++i) {
+		msurface_t *surf = &cl.worldmodel->surfaces[node->firstsurface + i];
 		vec3_t surf_normal;
-		float dist;
+		float surf_dist;
 
 		if ((surf->flags & (SURF_DRAWSKY | SURF_DRAWTURB | SURF_DRAWSPRITE)) || !surf->texinfo) {
 			continue;
@@ -1238,8 +1465,8 @@ static msurface_t *CL_SprayFindSurface(vec3_t point, vec3_t trace_normal)
 			continue;
 		}
 
-		dist = fabs(DotProduct(point, surf_normal) - (surf->flags & SURF_PLANEBACK ? -surf->plane->dist : surf->plane->dist));
-		if (dist > best_dist) {
+		surf_dist = fabs(DotProduct(point, surf_normal) - (surf->flags & SURF_PLANEBACK ? -surf->plane->dist : surf->plane->dist));
+		if (surf_dist > *best_dist) {
 			continue;
 		}
 
@@ -1247,10 +1474,27 @@ static msurface_t *CL_SprayFindSurface(vec3_t point, vec3_t trace_normal)
 			continue;
 		}
 
-		best = surf;
-		best_dist = dist;
+		*best = surf;
+		*best_dist = surf_dist;
 	}
 
+	CL_SprayFindSurfaceRecursive(node->children[0], point, trace_normal, best, best_dist);
+	CL_SprayFindSurfaceRecursive(node->children[1], point, trace_normal, best, best_dist);
+}
+
+// The trace hits collision hulls, but decals must attach to visible world
+// geometry. Find the render face under the hit point whose plane and polygon
+// match the trace result using the world BSP tree.
+static msurface_t *CL_SprayFindSurface(vec3_t point, vec3_t trace_normal)
+{
+	msurface_t *best = NULL;
+	float best_dist = CL_SPRAY_SURFACE_EPSILON;
+
+	if (!cl.worldmodel || !cl.worldmodel->nodes) {
+		return NULL;
+	}
+
+	CL_SprayFindSurfaceRecursive(cl.worldmodel->nodes + cl.worldmodel->firstnode, point, trace_normal, &best, &best_dist);
 	return best;
 }
 
@@ -1284,12 +1528,14 @@ static qbool CL_SprayCreateAtCrosshair(cl_spray_t *spray, const char *image_path
 	vec3_t forward, end;
 	trace_t trace;
 	msurface_t *surf;
+	cl_spray_coplanar_set_t coplanar;
 	vec3_t normal, right, up;
 	vec3_t spray_center;
 	int image_width, image_height;
 	float size = bound(1, cl_spray_size.value, 512);
 	float image_scale;
 	float half_width, half_height;
+	float search_radius;
 
 	if (!CL_SprayCanUse(quiet)) {
 		return false;
@@ -1330,18 +1576,22 @@ static qbool CL_SprayCreateAtCrosshair(cl_spray_t *spray, const char *image_path
 
 	CL_SprayViewAxis(normal, right, up);
 
+	// Collect nearby coplanar surfaces once for the entire fit/shift check.
+	search_radius = max(half_width, half_height) * 5.0f + CL_SPRAY_SURFACE_EPSILON * 2.0f;
+	CL_SprayCollectCoplanarSurfaces(&coplanar, trace.endpos, normal, search_radius);
+
 	// The trace point is the desired center. If it is near an edge, clamp the
 	// center inward and then re-run the full footprint test.
 	VectorCopy(trace.endpos, spray_center);
-	if (!CL_SprayPointFits(spray_center, normal, right, up, half_width, half_height)) {
-		CL_SprayShiftIntoBounds(spray_center, normal, right, up, half_width, half_height);
-	}
-	if (!CL_SprayPointFits(spray_center, normal, right, up, half_width, half_height)) {
-		if (!quiet) {
-			Com_Printf("spray: surface is too small\n");
-			CL_SprayPlayRejectSound();
+	if (!CL_SprayPointFits(&coplanar, spray_center, right, up, half_width, half_height)) {
+		if (!CL_SprayShiftIntoBounds(&coplanar, spray_center, right, up, half_width, half_height)
+			|| !CL_SprayPointFits(&coplanar, spray_center, right, up, half_width, half_height)) {
+			if (!quiet) {
+				Com_Printf("spray: surface is too small\n");
+				CL_SprayPlayRejectSound();
+			}
+			return false;
 		}
-		return false;
 	}
 
 	spray->active = true;
@@ -1382,9 +1632,9 @@ static int CL_SprayCommit(cl_spray_t *spray)
 
 	// Authoritative server ids should occupy at most one visible client slot.
 	// This also protects against duplicate metadata/payload delivery.
-	if (spray->upload_id > 0) {
+	if (spray->server_id > 0) {
 		for (i = 0; i < CL_MAX_SPRAYS; ++i) {
-			if (cl_sprays[i].active && cl_sprays[i].upload_id == spray->upload_id) {
+			if (cl_sprays[i].active && cl_sprays[i].server_id == spray->server_id) {
 				index = i;
 				break;
 			}
@@ -1419,15 +1669,30 @@ static void CL_SprayCancelUpload(void)
 
 static void CL_SprayRejectUpload(int id)
 {
-	if (cl_spray_upload.active && cl_spray_upload.id == id) {
-		int placed_index = cl_spray_upload.placed_index;
+	int i;
+	qbool matched = false;
 
-		// The local spray was optimistic; server denial means it must vanish
-		// instead of becoming a client-only decal in a networked match.
-		if (placed_index >= 0 && placed_index < CL_MAX_SPRAYS && cl_sprays[placed_index].upload_id == id) {
-			memset(&cl_sprays[placed_index], 0, sizeof(cl_sprays[placed_index]));
+	if (id <= 0) {
+		return;
+	}
+
+	if (cl_spray_pending.active && cl_spray_pending.local_upload_id == id) {
+		memset(&cl_spray_pending, 0, sizeof(cl_spray_pending));
+		matched = true;
+	}
+	// Legacy servers can deny after the last pixel was queued. Keep the
+	// correlation on the placement until a final accept (or id reuse).
+	for (i = 0; i < CL_MAX_SPRAYS; ++i) {
+		if (cl_sprays[i].active && cl_sprays[i].local_upload_id == id) {
+			memset(&cl_sprays[i], 0, sizeof(cl_sprays[i]));
+			matched = true;
 		}
+	}
+	if (cl_spray_upload.active && cl_spray_upload.id == id) {
 		CL_SprayCancelUpload();
+		matched = true;
+	}
+	if (matched) {
 		Com_Printf("spray: server denied spray\n");
 		CL_SprayPlayRejectSound();
 	}
@@ -1472,11 +1737,27 @@ static void CL_SprayClearServerId(int id)
 {
 	int i;
 
+	if (cl_spray_pending.active && cl_spray_pending.server_id == id) {
+		memset(&cl_spray_pending, 0, sizeof(cl_spray_pending));
+	}
+
 	for (i = 0; i < CL_MAX_SPRAYS; ++i) {
-		// upload_id becomes the authoritative server spray id after accept.
-		if (cl_sprays[i].active && cl_sprays[i].upload_id == id) {
+		if (cl_sprays[i].active && cl_sprays[i].server_id == id) {
 			memset(&cl_sprays[i], 0, sizeof(cl_sprays[i]));
 		}
+	}
+
+	// Drop any in-flight receive buffer for a cleared server spray id.
+	for (i = 0; i < CL_MAX_SERVER_SPRAY_RECEIVES; ++i) {
+		if (cl_server_spray_receives[i].active && cl_server_spray_receives[i].id == id) {
+			if (cl_server_spray_receives[i].pixels) {
+				Q_free(cl_server_spray_receives[i].pixels);
+			}
+			memset(&cl_server_spray_receives[i], 0, sizeof(cl_server_spray_receives[i]));
+		}
+	}
+	if (!cl_spray_upload.active) {
+		CL_SprayTryCommitPending();
 	}
 }
 
@@ -1489,10 +1770,10 @@ static void CL_SprayQueueUpload(int placed_index)
 	byte *pixels;
 	cl_spray_t *spray;
 
-	if (placed_index < 0 || placed_index >= CL_MAX_SPRAYS) {
+	if (placed_index < -1 || placed_index >= CL_MAX_SPRAYS) {
 		return;
 	}
-	spray = &cl_sprays[placed_index];
+	spray = placed_index < 0 ? &cl_spray_pending : &cl_sprays[placed_index];
 	if (cls.state != ca_active || cls.demoplayback || !spray->active) {
 		return;
 	}
@@ -1552,7 +1833,17 @@ static void CL_SprayQueueUpload(int placed_index)
 	if (cl_spray_upload_next_id > 255) {
 		cl_spray_upload_next_id = 1;
 	}
-	cl_spray_upload.placed_index = placed_index;
+	// An old server provides no completion acknowledgment. Its response to a
+	// prior use of this id is already ahead of the current accept in the
+	// reliable stream; retire the old placement's rollback association now.
+	{
+		int i;
+		for (i = 0; i < CL_MAX_SPRAYS; ++i) {
+			if (cl_sprays[i].local_upload_id == cl_spray_upload.id) {
+				cl_sprays[i].local_upload_id = 0;
+			}
+		}
+	}
 	cl_spray_upload.pixels = pixels;
 	cl_spray_upload.width = width;
 	cl_spray_upload.height = height;
@@ -1578,7 +1869,8 @@ static void CL_SprayQueueUpload(int placed_index)
 			cl_spray_upload.hash = CL_SprayHashBytes(pixels, width, height, cl_spray_upload.byte_count);
 		}
 	}
-	spray->upload_id = cl_spray_upload.id;
+	spray->local_upload_id = cl_spray_upload.id;
+	spray->server_id = 0;
 	VectorCopy(spray->origin, cl_spray_upload.origin);
 	VectorCopy(spray->right, cl_spray_upload.right);
 	VectorCopy(spray->up, cl_spray_upload.up);
@@ -1588,6 +1880,49 @@ static void CL_SprayQueueUpload(int placed_index)
 	// Alpha travels with the placement metadata and is applied by receivers at
 	// draw time. It never mutates pixels or changes the image hash.
 	cl_spray_upload.alpha = spray->alpha;
+}
+
+static void CL_SpraySubmit(cl_spray_t *spray)
+{
+	if (!cls.demoplayback && (cls.mvdprotocolextensions1 & MVD_PEXT1_SPRAYS)) {
+		if (cl_spray_upload.active || cl_spray_pending.active) {
+			Com_Printf("spray: network upload already in progress\n");
+			CL_SprayPlayRejectSound();
+			return;
+		}
+		cl_spray_pending = *spray;
+		CL_SprayQueueUpload(-1);
+	}
+	else {
+		CL_SprayQueueUpload(CL_SprayCommit(spray));
+	}
+}
+
+static void CL_SprayTryCommitPending(void)
+{
+	int i;
+
+	if (!cl_spray_pending.active || cl_spray_pending.server_id <= 0) {
+		return;
+	}
+	// Legacy servers may not have sent their eviction clear yet. Keep the
+	// accepted decal in its separate slot until authoritative storage is free.
+	for (i = 0; i < CL_MAX_SPRAYS; ++i) {
+		if (!cl_sprays[i].active || cl_sprays[i].server_id == cl_spray_pending.server_id) {
+			CL_SprayCommit(&cl_spray_pending);
+			memset(&cl_spray_pending, 0, sizeof(cl_spray_pending));
+			return;
+		}
+	}
+}
+
+static void CL_SprayFinishUpload(qbool final_accept)
+{
+	if (final_accept) {
+		cl_spray_pending.local_upload_id = 0;
+	}
+	CL_SprayTryCommitPending();
+	CL_SprayCancelUpload();
 }
 
 static qbool CL_SprayArgIsGeneratedKeyCode(const char *arg)
@@ -1634,7 +1969,6 @@ static qbool CL_SprayCommandImagePath(qbool button_command, char *path, size_t p
 static void CL_Spray_f(void)
 {
 	cl_spray_t spray;
-	int placed_index;
 	char image_path[MAX_QPATH];
 
 	if (!CL_SprayCanUse(false)) {
@@ -1647,8 +1981,7 @@ static void CL_Spray_f(void)
 
 	memset(&spray, 0, sizeof(spray));
 	if (CL_SprayCreateAtCrosshair(&spray, image_path, false)) {
-		placed_index = CL_SprayCommit(&spray);
-		CL_SprayQueueUpload(placed_index);
+		CL_SpraySubmit(&spray);
 	}
 }
 
@@ -1679,7 +2012,6 @@ static void CL_SprayDown_f(void)
 static void CL_SprayUp_f(void)
 {
 	cl_spray_t spray;
-	int placed_index;
 
 	if (!cl_spray_preview_active) {
 		cl_spray_preview_image_path[0] = '\0';
@@ -1688,8 +2020,7 @@ static void CL_SprayUp_f(void)
 
 	memset(&spray, 0, sizeof(spray));
 	if (CL_SprayCreateAtCrosshair(&spray, cl_spray_preview_image_path, false)) {
-		placed_index = CL_SprayCommit(&spray);
-		CL_SprayQueueUpload(placed_index);
+		CL_SpraySubmit(&spray);
 	}
 	cl_spray_preview_active = false;
 	cl_spray_preview_image_path[0] = '\0';
@@ -1708,16 +2039,16 @@ static void CL_SprayAddToScene(cl_spray_t *spray, byte color[4])
 		return;
 	}
 
+	memcpy(spray_color, color, sizeof(spray_color));
+	alpha = bound(0, spray->alpha, 1) * bound(0, cl_spray_show.value, 1);
+	if (alpha <= 0) {
+		return;
+	}
+
 	// The decal batch was initialized with a null texture, which tells the
 	// sprite renderer to use this entry-specific texture reference.
 	vert = R_Sprite3DAddEntrySpecific(SPRITE3D_DECALS, 4, spray->texture);
 	if (!vert) {
-		return;
-	}
-
-	memcpy(spray_color, color, sizeof(spray_color));
-	alpha = bound(0, spray->alpha, 1) * bound(0, cl_spray_show.value, 1);
-	if (alpha <= 0) {
 		return;
 	}
 
@@ -1831,13 +2162,19 @@ void CL_SpraysUploadNext(void)
 		cl_spray_upload.offset += chunk;
 
 		if (cl_spray_upload.offset == cl_spray_upload.byte_count) {
-			// The server now owns distribution. Keep the local decal, but release
-			// the upload buffer and state.
+			// Queuing pixels does not complete a transaction. New servers send a
+			// final accept/deny after verifying and storing the complete image.
 			CL_SprayDebugHash("send complete",
 					cl_spray_upload.id,
 					cl_spray_upload.hash,
 					"full-payload");
-			CL_SprayCancelUpload();
+			if (!cl_spray_upload.pending) {
+				CL_SprayFinishUpload(false);
+			}
+			else {
+				Q_free(cl_spray_upload.pixels);
+				cl_spray_upload.pixels = NULL;
+			}
 			return;
 		}
 	}
@@ -1849,28 +2186,186 @@ void CL_SpraysDisconnect(void)
 	// normalized image bytes, not any particular server's cache state.
 	CL_SprayClearServerImageCache(false);
 	CL_SprayClearPlaced();
+	CL_SprayClearGeometryCache();
 }
 
-static cl_server_spray_image_t *CL_SprayServerImageForId(int id)
+static void CL_SprayDeleteServerCacheEntry(cl_server_spray_cache_t *entry)
 {
 	int i;
-	cl_server_spray_image_t *first_free = NULL;
+
+	if (!entry->active) {
+		return;
+	}
+
+	if (entry->pixels) {
+		// Detach any placed sprays referencing the soon-to-be-deleted GPU
+		// texture so rendering never binds a recycled or freed texture handle.
+		for (i = 0; i < CL_MAX_SPRAYS; ++i) {
+			if (cl_sprays[i].active && cl_sprays[i].hash == entry->hash) {
+				cl_sprays[i].texture = null_texture_reference;
+			}
+		}
+
+		// Only delete GPU textures owned by this cache entry (local-backed
+		// entries have pixels == NULL and share cl_spray_textures[] textures).
+		if (R_TextureReferenceIsValid(entry->texture_array)) {
+			R_DeleteTextureArray(&entry->texture_array);
+		}
+		else if (R_TextureReferenceIsValid(entry->texture)) {
+			R_DeleteTexture(&entry->texture);
+		}
+		Q_free(entry->pixels);
+	}
+	memset(entry, 0, sizeof(*entry));
+}
+
+static void CL_SprayResetServerReceive(cl_server_spray_receive_t *recv)
+{
+	if (recv->pixels) {
+		Q_free(recv->pixels);
+	}
+	memset(recv, 0, sizeof(*recv));
+}
+
+static cl_server_spray_cache_t *CL_SprayServerCacheForHash(unsigned long long hash)
+{
+	int i;
 
 	for (i = 0; i < CL_MAX_SERVER_SPRAY_IMAGES; ++i) {
-		if (cl_server_spray_images[i].active && cl_server_spray_images[i].id == id) {
-			return &cl_server_spray_images[i];
+		if (cl_server_spray_cache[i].active && cl_server_spray_cache[i].hash == hash) {
+			return &cl_server_spray_cache[i];
 		}
-		if (!cl_server_spray_images[i].active && !first_free) {
-			first_free = &cl_server_spray_images[i];
+	}
+	return NULL;
+}
+
+// A full transfer means the sender may have reintroduced a forgotten hash.
+// Refresh its position even when the pixels were already cached locally.
+// Local images need no entry here: their CPU pixels survive every map cache.
+static void CL_SprayRememberReceivedImage(unsigned long long hash)
+{
+	int i;
+
+	if (CL_SprayTextureCacheForHash(hash)) {
+		return;
+	}
+	for (i = 0; i < cl_spray_recent_hash_count; ++i) {
+		if (cl_spray_recent_hashes[i] == hash) {
+			memmove(cl_spray_recent_hashes + i, cl_spray_recent_hashes + i + 1,
+				(cl_spray_recent_hash_count - i - 1) * sizeof(cl_spray_recent_hashes[0]));
+			--cl_spray_recent_hash_count;
+			break;
+		}
+	}
+	if (cl_spray_recent_hash_count == spraynet_cache_images) {
+		memmove(cl_spray_recent_hashes, cl_spray_recent_hashes + 1,
+			(spraynet_cache_images - 1) * sizeof(cl_spray_recent_hashes[0]));
+		--cl_spray_recent_hash_count;
+	}
+	cl_spray_recent_hashes[cl_spray_recent_hash_count++] = hash;
+}
+
+static qbool CL_SprayImageIsPinned(unsigned long long hash)
+{
+	int i;
+
+	for (i = 0; i < cl_spray_recent_hash_count; ++i) {
+		if (cl_spray_recent_hashes[i] == hash) {
+			return true;
+		}
+	}
+	for (i = 0; i < CL_MAX_SPRAYS; ++i) {
+		if (cl_sprays[i].active && cl_sprays[i].hash == hash) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static cl_server_spray_cache_t *CL_SprayServerCacheStore(unsigned long long hash, int width, int height, int byte_count, const byte *pixels, texture_ref texture, texture_ref texture_array)
+{
+	int i;
+	cl_server_spray_cache_t *slot = CL_SprayServerCacheForHash(hash);
+
+	if (slot) {
+		// Already cached in FIFO table; keep existing pixels/textures and order.
+		if (!R_TextureReferenceIsValid(slot->texture) && R_TextureReferenceIsValid(texture)) {
+			slot->texture = texture;
+			slot->texture_array = texture_array;
+		}
+		return slot;
+	}
+
+	for (i = 0; i < CL_MAX_SERVER_SPRAY_IMAGES; ++i) {
+		if (!cl_server_spray_cache[i].active) {
+			slot = &cl_server_spray_cache[i];
+			break;
 		}
 	}
 
+	if (!slot) {
+		cl_server_spray_cache_t *oldest = NULL;
+
+		for (i = 0; i < CL_MAX_SERVER_SPRAY_IMAGES; ++i) {
+			cl_server_spray_cache_t *entry = &cl_server_spray_cache[i];
+			if (!CL_SprayImageIsPinned(entry->hash)
+				&& (!oldest || (int)(entry->order - oldest->order) < 0)) {
+				oldest = entry;
+			}
+		}
+		// At most 64 active hashes plus 64 recent transfers are pinned. The
+		// incoming image is already in recent transfers, leaving a free victim.
+		if (!oldest) {
+			Host_Error("CL_SprayServerCacheStore: all spray images are pinned");
+			return NULL;
+		}
+		CL_SprayDeleteServerCacheEntry(oldest);
+		slot = oldest;
+	}
+
+	memset(slot, 0, sizeof(*slot));
+	slot->active = true;
+	slot->hash = hash;
+	slot->order = ++cl_server_spray_cache_order;
+	slot->width = width;
+	slot->height = height;
+	slot->byte_count = byte_count;
+	if (pixels && byte_count > 0) {
+		slot->pixels = (byte *)Q_malloc(byte_count);
+		memcpy(slot->pixels, pixels, byte_count);
+	}
+	slot->texture = texture;
+	slot->texture_array = texture_array;
+	return slot;
+}
+
+static cl_server_spray_receive_t *CL_SprayServerReceiveForId(int id, qbool create)
+{
+	int i;
+	cl_server_spray_receive_t *first_free = NULL;
+	cl_server_spray_receive_t *first_complete = NULL;
+
+	for (i = 0; i < CL_MAX_SERVER_SPRAY_RECEIVES; ++i) {
+		if (cl_server_spray_receives[i].active && cl_server_spray_receives[i].id == id) {
+			return &cl_server_spray_receives[i];
+		}
+		if (!cl_server_spray_receives[i].active && !first_free) {
+			first_free = &cl_server_spray_receives[i];
+		}
+		else if (cl_server_spray_receives[i].active && cl_server_spray_receives[i].complete && !first_complete) {
+			first_complete = &cl_server_spray_receives[i];
+		}
+	}
+
+	if (!create) {
+		return NULL;
+	}
+
 	if (!first_free) {
-		// This is only a temporary receive buffer. If many incomplete network
-		// sprays are in flight, reuse a deterministic slot rather than growing.
-		// Completed entries may be evicted here; future placement-only reuse is
-		// an optimization, not a correctness requirement.
-		first_free = &cl_server_spray_images[abs(id) % CL_MAX_SERVER_SPRAY_IMAGES];
+		// Prefer evicting an already-completed receive tracker over an
+		// in-progress pixel transfer.
+		first_free = first_complete ? first_complete : &cl_server_spray_receives[id % CL_MAX_SERVER_SPRAY_RECEIVES];
+		CL_SprayResetServerReceive(first_free);
 	}
 
 	memset(first_free, 0, sizeof(*first_free));
@@ -1879,30 +2374,25 @@ static cl_server_spray_image_t *CL_SprayServerImageForId(int id)
 	return first_free;
 }
 
-static cl_server_spray_image_t *CL_SprayServerImageForHash(unsigned long long hash)
-{
-	int i;
-
-	for (i = 0; i < CL_MAX_SERVER_SPRAY_IMAGES; ++i) {
-		if (cl_server_spray_images[i].active && cl_server_spray_images[i].complete && cl_server_spray_images[i].hash == hash && R_TextureReferenceIsValid(cl_server_spray_images[i].texture)) {
-			return &cl_server_spray_images[i];
-		}
-	}
-	return NULL;
-}
-
 static void CL_SprayClearServerImageCache(qbool preserve_incomplete)
 {
 	int i;
 
 	for (i = 0; i < CL_MAX_SERVER_SPRAY_IMAGES; ++i) {
+		CL_SprayDeleteServerCacheEntry(&cl_server_spray_cache[i]);
+	}
+	cl_server_spray_cache_order = 0;
+	cl_spray_recent_hash_count = 0;
+
+	for (i = 0; i < CL_MAX_SERVER_SPRAY_RECEIVES; ++i) {
 		// During signon, a server spray begin can arrive just before the
 		// renderer observes the new worldmodel. Preserve incomplete receives so
 		// the following pixel chunks still have their begin state.
-		if (preserve_incomplete && cl_server_spray_images[i].active && cl_server_spray_images[i].have_begin && !cl_server_spray_images[i].complete) {
+		if (preserve_incomplete && cl_server_spray_receives[i].active
+				&& cl_server_spray_receives[i].have_begin && !cl_server_spray_receives[i].complete) {
 			continue;
 		}
-		memset(&cl_server_spray_images[i], 0, sizeof(cl_server_spray_images[i]));
+		CL_SprayResetServerReceive(&cl_server_spray_receives[i]);
 	}
 }
 
@@ -1916,7 +2406,8 @@ static void CL_SprayCommitServerTexture(int id, unsigned long long hash, texture
 	spray.active = true;
 	spray.texture = texture;
 	spray.texture_index = 0;
-	spray.upload_id = id;
+	spray.server_id = id;
+	spray.local_upload_id = 0;
 	spray.hash = hash;
 	VectorCopy(origin, spray.origin);
 	VectorCopy(right, spray.right);
@@ -1933,70 +2424,88 @@ static void CL_SprayCommitServerTexture(int id, unsigned long long hash, texture
 	}
 }
 
-static void CL_SprayPlaceServerImage(cl_server_spray_image_t *image)
+static void CL_SprayPlaceServerReceive(cl_server_spray_receive_t *recv)
 {
+	cl_server_spray_cache_t *cached;
 	texture_ref texture;
+	texture_ref texture_array = null_texture_reference;
 
-	texture = image->texture;
-	if (!R_TextureReferenceIsValid(texture)) {
-		texture = CL_SprayTextureFromPixels(image->id, image->pixels, image->width, image->height, image->byte_count, &image->texture_array);
+	CL_SprayRememberReceivedImage(recv->hash);
+
+	cached = CL_SprayServerCacheForHash(recv->hash);
+	if (cached && R_TextureReferenceIsValid(cached->texture)) {
+		texture = cached->texture;
+	}
+	else {
+		texture = CL_SprayTextureFromPixels(recv->hash, recv->pixels, recv->width, recv->height, recv->byte_count, &texture_array);
 		if (!R_TextureReferenceIsValid(texture)) {
 			return;
 		}
-		image->texture = texture;
+		CL_SprayServerCacheStore(recv->hash, recv->width, recv->height, recv->byte_count, recv->pixels, texture, texture_array);
 	}
 
-	// Once the raw bytes are complete, convert the receive buffer into the same
-	// renderable spray representation used by local decals.
-	image->complete = true;
-	CL_SprayCommitServerTexture(image->id, image->hash, texture, image->origin, image->right, image->up, image->half_width, image->half_height, image->alpha, image->silent);
+	// Release the receive staging buffer once pixels are stored in the hash cache.
+	if (recv->pixels) {
+		Q_free(recv->pixels);
+		recv->pixels = NULL;
+	}
+	recv->complete = true;
+	CL_SprayCommitServerTexture(recv->id, recv->hash, texture, recv->origin, recv->right, recv->up, recv->half_width, recv->half_height, recv->alpha, recv->silent);
 }
 
-static void CL_SprayTrackResolvedServerImage(int id, unsigned long long hash, int width, int height, int byte_count, texture_ref texture, qbool silent)
+static void CL_SprayTrackResolvedServerReceive(int id, unsigned long long hash, int width, int height, int byte_count, qbool silent)
 {
-	cl_server_spray_image_t *image = CL_SprayServerImageForId(id);
+	cl_server_spray_receive_t *recv = CL_SprayServerReceiveForId(id, true);
 
-	// The client may already have this image by hash, but the server might not
-	// know that yet. Keep a completed entry for this id so any redundant pixel
-	// chunks can be consumed without being mistaken for an out-of-order upload.
-	image->active = true;
-	image->have_begin = true;
-	image->silent = silent;
-	image->complete = true;
-	image->id = id;
-	image->hash = hash;
-	image->width = width;
-	image->height = height;
-	image->byte_count = byte_count;
-	image->received = 0;
-	image->texture = texture;
-	image->texture_array = null_texture_reference;
+	// The client may already have this image by hash, but the server or demo
+	// stream might still send pixel chunks for this id. Keep a lightweight
+	// completed receive tracker (no pixel buffer) so redundant chunks are
+	// cleanly discarded without evicting cached textures.
+	if (recv->pixels) {
+		Q_free(recv->pixels);
+		recv->pixels = NULL;
+	}
+	recv->active = true;
+	recv->have_begin = true;
+	recv->silent = silent;
+	recv->complete = true;
+	recv->id = id;
+	recv->hash = hash;
+	recv->width = width;
+	recv->height = height;
+	recv->byte_count = byte_count;
+	recv->received = 0;
+	recv->received_total = 0;
+	memset(recv->received_bitmap, 0, sizeof(recv->received_bitmap));
 }
 
 void CL_SpraysParseServerMessage(qbool demo_tolerant)
 {
 	int sub = MSG_ReadByte();
 	int id, width, height, byte_count;
-	cl_server_spray_image_t *image;
+	cl_server_spray_receive_t *recv;
+
+	if (msg_badread) {
+		if (!demo_tolerant) {
+			Host_Error("CL_SpraysParseServerMessage: truncated spray message");
+		}
+		return;
+	}
 
 	if (sub == spraynet_begin || sub == spraynet_begin_silent) {
 		unsigned long long hash;
 		vec3_t origin, right, up;
 		float half_width, half_height;
 		float alpha;
-		cl_server_spray_image_t *cached;
+		cl_server_spray_cache_t *cached;
 		cl_spray_texture_t *local_cached;
 		qbool silent = (sub == spraynet_begin_silent);
 
-		id = MSG_ReadShort();
+		id = (unsigned short)MSG_ReadShort();
 		hash = CL_SprayMSGReadHash();
-		width = MSG_ReadShort();
-		height = MSG_ReadShort();
+		width = (unsigned short)MSG_ReadShort();
+		height = (unsigned short)MSG_ReadShort();
 		byte_count = MSG_ReadLong();
-
-		if (!CL_SprayValidImageSize(width, height, byte_count)) {
-			Host_Error("CL_SpraysParseServerMessage: bad spray image dimensions");
-		}
 
 		// Placement arrives once, before pixel chunks. Pixels may span many
 		// network messages, so keep the target quad with the receive buffer.
@@ -2013,23 +2522,44 @@ void CL_SpraysParseServerMessage(qbool demo_tolerant)
 		half_height = MSG_ReadFloat();
 		alpha = MSG_ReadFloat();
 
-		if (half_width <= 0 || half_height <= 0 || half_width > 4096 || half_height > 4096) {
+		if (msg_badread) {
+			if (!demo_tolerant) {
+				Host_Error("CL_SpraysParseServerMessage: truncated spray begin");
+			}
+			return;
+		}
+
+		if (!CL_SprayValidImageSize(width, height, byte_count)) {
+			if (demo_tolerant) {
+				return;
+			}
+			Host_Error("CL_SpraysParseServerMessage: bad spray image dimensions");
+		}
+
+		if (!CL_SprayValidVec3(origin) || !CL_SprayValidVec3(right) || !CL_SprayValidVec3(up)
+				|| !CL_SprayValidHalfSize(half_width) || !CL_SprayValidHalfSize(half_height)) {
+			if (demo_tolerant) {
+				return;
+			}
 			Host_Error("CL_SpraysParseServerMessage: bad spray size");
 		}
 
-		if (alpha < 0 || alpha > 1) {
+		if (!CL_SprayValidAlpha(alpha)) {
+			if (demo_tolerant) {
+				return;
+			}
 			Host_Error("CL_SpraysParseServerMessage: bad spray alpha");
 		}
 
 		// If this exact RGBA image was already received, the server can send
 		// only a new placement. The hash is an index, not an auth boundary.
-		cached = CL_SprayServerImageForHash(hash);
-		if (cached) {
+		cached = CL_SprayServerCacheForHash(hash);
+		if (cached && R_TextureReferenceIsValid(cached->texture)) {
 			CL_SprayDebugHash("recv metadata",
 					id,
 					hash,
 					va("size=%dx%d bytes=%d cached=server-image payload=metadata-only", width, height, byte_count));
-			CL_SprayTrackResolvedServerImage(id, hash, width, height, byte_count, cached->texture, silent);
+			CL_SprayTrackResolvedServerReceive(id, hash, width, height, byte_count, silent);
 			CL_SprayCommitServerTexture(id, hash, cached->texture, origin, right, up, half_width, half_height, alpha, silent);
 			return;
 		}
@@ -2039,13 +2569,14 @@ void CL_SpraysParseServerMessage(qbool demo_tolerant)
 			texture_ref texture = CL_SprayCacheTexture(local_cached, &texture_index, true);
 
 			if (R_TextureReferenceIsValid(texture)) {
-				// This is usually the original sender receiving an authoritative
-				// placement for an image it loaded locally.
+				// Local images stay permanently resolvable via
+				// CL_SprayTextureCacheForHash; do not occupy a remote cache
+				// slot that MVDSV tracks for server-sent hashes.
 				CL_SprayDebugHash("recv metadata",
 						id,
 						hash,
 						va("size=%dx%d bytes=%d cached=local-image payload=metadata-only", width, height, byte_count));
-				CL_SprayTrackResolvedServerImage(id, hash, width, height, byte_count, texture, silent);
+				CL_SprayTrackResolvedServerReceive(id, hash, width, height, byte_count, silent);
 				CL_SprayCommitServerTexture(id, hash, texture, origin, right, up, half_width, half_height, alpha, silent);
 				return;
 			}
@@ -2055,48 +2586,65 @@ void CL_SpraysParseServerMessage(qbool demo_tolerant)
 				id,
 				hash,
 				va("size=%dx%d bytes=%d cached=no payload=full-payload", width, height, byte_count));
-		image = CL_SprayServerImageForId(id);
-		image->received = 0;
-		memset(image->received_blocks, 0, sizeof(image->received_blocks));
-		image->have_begin = true;
-		image->silent = silent;
-		image->complete = false;
-		image->hash = hash;
-		image->width = width;
-		image->height = height;
-		image->byte_count = byte_count;
-		image->texture = null_texture_reference;
-		image->texture_array = null_texture_reference;
-	VectorCopy(origin, image->origin);
-	VectorCopy(right, image->right);
-	VectorCopy(up, image->up);
-	image->half_width = half_width;
-	image->half_height = half_height;
-	image->alpha = alpha;
-	return;
+		recv = CL_SprayServerReceiveForId(id, true);
+		CL_SprayResetServerReceive(recv);
+		recv->active = true;
+		recv->id = id;
+		recv->have_begin = true;
+		recv->silent = silent;
+		recv->complete = false;
+		recv->hash = hash;
+		recv->width = width;
+		recv->height = height;
+		recv->byte_count = byte_count;
+		recv->pixels = (byte *)Q_calloc(1, byte_count);
+		VectorCopy(origin, recv->origin);
+		VectorCopy(right, recv->right);
+		VectorCopy(up, recv->up);
+		recv->half_width = half_width;
+		recv->half_height = half_height;
+		recv->alpha = alpha;
+		return;
 	}
 
 	if (sub == spraynet_pixels) {
 		int offset, len;
 		byte discarded[spraynet_chunk_bytes];
 
-		id = MSG_ReadShort();
+		id = (unsigned short)MSG_ReadShort();
 		offset = MSG_ReadLong();
-		len = MSG_ReadShort();
-		image = CL_SprayServerImageForId(id);
+		len = (unsigned short)MSG_ReadShort();
+		if (msg_badread) {
+			if (!demo_tolerant) {
+				Host_Error("CL_SpraysParseServerMessage: truncated spray chunk header");
+			}
+			return;
+		}
+		recv = CL_SprayServerReceiveForId(id, false);
 
-		if (image->complete) {
-			if (!image->have_begin || offset < 0 || len < 0 || len > (int)sizeof(discarded) || offset + len > image->byte_count) {
-				Host_Error("CL_SpraysParseServerMessage: bad redundant spray chunk id=%d offset=%d expected=%d len=%d have_begin=%d", id, offset, image->received, len, image->have_begin);
+		if (recv && recv->complete) {
+			if (!recv->have_begin || offset < 0 || len <= 0 || len > (int)sizeof(discarded) || offset > recv->byte_count || len > recv->byte_count - offset) {
+				if (demo_tolerant) {
+					MSG_ReadSkip(min(len, (int)sizeof(discarded)));
+					return;
+				}
+				Host_Error("CL_SpraysParseServerMessage: bad redundant spray chunk id=%d offset=%d expected=%d len=%d have_begin=%d", id, offset, recv->received, len, recv->have_begin);
 			}
 			MSG_ReadData(discarded, len);
+			if (msg_badread) {
+				return;
+			}
 			CL_SprayDebugHash("recv redundant-payload",
 					id,
-					image->hash,
+					recv->hash,
 					va("offset=%d len=%d cached=server-image", offset, len));
-			image->received = offset + len;
-			if (image->received == image->byte_count) {
-				image->received = 0;
+			CL_SprayMarkReceivedBytes(recv, offset, len);
+			CL_SprayUpdateContiguousReceive(recv);
+			if (recv->received_total == recv->byte_count) {
+				CL_SprayRememberReceivedImage(recv->hash);
+				recv->received = 0;
+				recv->received_total = 0;
+				memset(recv->received_bitmap, 0, sizeof(recv->received_bitmap));
 			}
 			return;
 		}
@@ -2104,56 +2652,72 @@ void CL_SpraysParseServerMessage(qbool demo_tolerant)
 		// Live reliable chunks are expected in order. Demo/QTV hidden streams
 		// may expose non-contiguous hidden blocks, so the demo path stores valid
 		// later chunks and waits until the byte stream is complete.
-		if (!image->have_begin || offset != image->received || offset < 0 || len < 0 || offset + len > image->byte_count) {
-			if (demo_tolerant && offset >= 0 && len >= 0 && len <= (int)sizeof(discarded)
-				&& (!image->have_begin || offset + len <= image->byte_count)) {
-				if (!image->have_begin) {
+		if (!recv || !recv->have_begin || !recv->pixels || offset != recv->received || offset < 0 || len <= 0 || len > (int)sizeof(discarded) || offset > recv->byte_count || len > recv->byte_count - offset) {
+			if (demo_tolerant && offset >= 0 && len > 0 && len <= (int)sizeof(discarded)
+				&& (!recv || !recv->have_begin || (offset <= recv->byte_count && len <= recv->byte_count - offset))) {
+				if (!recv || !recv->have_begin || !recv->pixels) {
 					MSG_ReadData(discarded, len);
 					CL_SprayDebugHash("recv skipped-payload",
 							id,
-							image->hash,
-							va("offset=%d expected=%d len=%d have_begin=%d", offset, image->received, len, image->have_begin));
+							recv ? recv->hash : 0,
+							va("offset=%d expected=%d len=%d have_begin=%d", offset, recv ? recv->received : 0, len, recv ? recv->have_begin : 0));
 					return;
 				}
-				MSG_ReadData(image->pixels + offset, len);
-				CL_SprayMarkReceivedBytes(image, offset, len);
-				CL_SprayUpdateContiguousReceive(image);
+				MSG_ReadData(recv->pixels + offset, len);
+				if (msg_badread) {
+					return;
+				}
+				CL_SprayMarkReceivedBytes(recv, offset, len);
+				CL_SprayUpdateContiguousReceive(recv);
 				CL_SprayDebugHash("recv out-of-order-payload",
 						id,
-						image->hash,
-						va("offset=%d expected=%d len=%d have_begin=%d", offset, image->received, len, image->have_begin));
-				if (image->received == image->byte_count) {
-					if (CL_SprayHashBytes(image->pixels, image->width, image->height, image->byte_count) != image->hash) {
-						Host_Error("CL_SpraysParseServerMessage: spray hash mismatch");
+						recv->hash,
+						va("offset=%d expected=%d len=%d have_begin=%d", offset, recv->received, len, recv->have_begin));
+				if (recv->received == recv->byte_count && recv->received_total == recv->byte_count) {
+					if (CL_SprayHashBytes(recv->pixels, recv->width, recv->height, recv->byte_count) != recv->hash) {
+						CL_SprayResetServerReceive(recv);
+						return;
 					}
 					CL_SprayDebugHash("recv complete",
 							id,
-							image->hash,
+							recv->hash,
 							"full-payload");
-					CL_SprayPlaceServerImage(image);
+					CL_SprayPlaceServerReceive(recv);
 				}
 				return;
 			}
-			Host_Error("CL_SpraysParseServerMessage: bad spray chunk id=%d offset=%d expected=%d len=%d have_begin=%d", id, offset, image->received, len, image->have_begin);
+			if (demo_tolerant) {
+				return;
+			}
+			Host_Error("CL_SpraysParseServerMessage: bad spray chunk id=%d offset=%d expected=%d len=%d have_begin=%d", id, offset, recv ? recv->received : 0, len, recv ? recv->have_begin : 0);
 		}
-		MSG_ReadData(image->pixels + offset, len);
-		CL_SprayMarkReceivedBytes(image, offset, len);
+		MSG_ReadData(recv->pixels + offset, len);
+		if (msg_badread) {
+			if (!demo_tolerant) {
+				Host_Error("CL_SpraysParseServerMessage: truncated spray pixel data");
+			}
+			return;
+		}
+		CL_SprayMarkReceivedBytes(recv, offset, len);
 		CL_SprayDebugHash("recv payload",
 				id,
-				image->hash,
-				va("offset=%d len=%d total=%d", offset, len, image->byte_count));
-		image->received = offset + len;
-		CL_SprayUpdateContiguousReceive(image);
+				recv->hash,
+				va("offset=%d len=%d total=%d", offset, len, recv->byte_count));
+		CL_SprayUpdateContiguousReceive(recv);
 
-		if (image->received == image->byte_count) {
-			if (CL_SprayHashBytes(image->pixels, image->width, image->height, image->byte_count) != image->hash) {
+		if (recv->received == recv->byte_count && recv->received_total == recv->byte_count) {
+			if (CL_SprayHashBytes(recv->pixels, recv->width, recv->height, recv->byte_count) != recv->hash) {
+				if (demo_tolerant) {
+					CL_SprayResetServerReceive(recv);
+					return;
+				}
 				Host_Error("CL_SpraysParseServerMessage: spray hash mismatch");
 			}
 			CL_SprayDebugHash("recv complete",
 					id,
-					image->hash,
+					recv->hash,
 					"full-payload");
-			CL_SprayPlaceServerImage(image);
+			CL_SprayPlaceServerReceive(recv);
 		}
 		return;
 	}
@@ -2161,38 +2725,53 @@ void CL_SpraysParseServerMessage(qbool demo_tolerant)
 	if (sub == spraynet_accept) {
 		int server_id;
 		int flags;
-		id = MSG_ReadShort();
-		server_id = MSG_ReadShort();
+		id = (unsigned short)MSG_ReadShort();
+		server_id = (unsigned short)MSG_ReadShort();
 		flags = MSG_ReadByte();
+		if (msg_badread) {
+			if (!demo_tolerant) {
+				Host_Error("CL_SpraysParseServerMessage: truncated spray accept");
+			}
+			return;
+		}
 		if (cl_spray_upload.active && cl_spray_upload.id == id) {
-			int placed_index = cl_spray_upload.placed_index;
+			qbool first_accept = !cl_spray_upload.accepted;
 
 			cl_spray_upload.accepted = true;
 			cl_spray_upload.send_pixels = (flags & spraynet_accept_need_pixels) != 0;
+			cl_spray_upload.pending = (flags & spraynet_accept_pending) != 0;
 			CL_SprayDebugHash("recv accept",
 					id,
 					cl_spray_upload.hash,
 					va("server_id=%d payload=%s", server_id, cl_spray_upload.send_pixels ? "full-payload" : "metadata-only"));
 			// From this point forward, clear messages refer to the server id,
 			// not the short-lived local upload id.
-			if (placed_index >= 0 && placed_index < CL_MAX_SPRAYS && cl_sprays[placed_index].upload_id == id) {
-				cl_sprays[placed_index].upload_id = server_id;
-				CL_SprayPlayPlacementSound(cl_sprays[placed_index].origin);
+			if (cl_spray_pending.active && cl_spray_pending.local_upload_id == id) {
+				cl_spray_pending.server_id = server_id;
+				if (first_accept) {
+					CL_SprayPlayPlacementSound(cl_spray_pending.origin);
+				}
 			}
 			if (!cl_spray_upload.send_pixels) {
 				CL_SprayDebugHash("send complete",
 						id,
 						cl_spray_upload.hash,
 						"metadata-only");
-				CL_SprayCancelUpload();
+				CL_SprayFinishUpload(true);
 			}
 		}
 		return;
 	}
 
 	if (sub == spraynet_deny) {
-		id = MSG_ReadShort();
+		id = (unsigned short)MSG_ReadShort();
 		MSG_ReadShort();
+		if (msg_badread) {
+			if (!demo_tolerant) {
+				Host_Error("CL_SpraysParseServerMessage: truncated spray deny");
+			}
+			return;
+		}
 		if (cl_spray_upload.active && cl_spray_upload.id == id) {
 			CL_SprayDebugHash("recv deny", id, cl_spray_upload.hash, "");
 		}
@@ -2201,6 +2780,7 @@ void CL_SpraysParseServerMessage(qbool demo_tolerant)
 	}
 
 	if (sub == spraynet_clear_all) {
+		int i;
 		// Clear-all is a visibility event, not a cache reset. The server keeps
 		// its per-client known-hash table across clear-all, so the client must
 		// keep received image textures available for future placement-only uses.
@@ -2208,11 +2788,20 @@ void CL_SpraysParseServerMessage(qbool demo_tolerant)
 			Con_Printf("spray debug: recv clear-all\n");
 		}
 		CL_SprayClearPlaced();
+		for (i = 0; i < CL_MAX_SERVER_SPRAY_RECEIVES; ++i) {
+			CL_SprayResetServerReceive(&cl_server_spray_receives[i]);
+		}
 		return;
 	}
 
 	if (sub == spraynet_clear_one) {
-		id = MSG_ReadShort();
+		id = (unsigned short)MSG_ReadShort();
+		if (msg_badread) {
+			if (!demo_tolerant) {
+				Host_Error("CL_SpraysParseServerMessage: truncated spray clear-one");
+			}
+			return;
+		}
 		if (cl_spray_debug.value) {
 			Con_Printf("spray debug: recv clear-one id=%d\n", id);
 		}
@@ -2220,7 +2809,30 @@ void CL_SpraysParseServerMessage(qbool demo_tolerant)
 		return;
 	}
 
+	if (demo_tolerant) {
+		return;
+	}
 	Host_Error("CL_SpraysParseServerMessage: unknown spray submessage %d", sub);
+}
+
+void CL_SpraysParseHiddenMessage(int size)
+{
+	int message_size = net_message.cursize;
+	int start = MSG_GetReadCount();
+	int end;
+
+	if (size < 0 || size > message_size - start) {
+		msg_badread = true;
+		return;
+	}
+	end = start + size;
+	// Bound every MSG_Read* to this block, then skip invalid payloads without
+	// letting a damaged spray consume the following hidden block's header.
+	net_message.cursize = end;
+	CL_SpraysParseServerMessage(true);
+	net_message.cursize = message_size;
+	msg_readcount = end;
+	msg_badread = false;
 }
 
 void CL_SpraysAddToScene(void)
@@ -2232,10 +2844,17 @@ void CL_SpraysAddToScene(void)
 	byte preview_color[4] = { 255, 255, 255, 255 };
 
 	if (cl_spray_worldmodel != cl.worldmodel) {
-		// A worldmodel change means a new map/reload. MVDSV also resets its
-		// spray image and known-hash caches there, so drop server image cache.
-		CL_SprayClearServerImageCache(true);
-		CL_SprayClearPlaced();
+		// CL_ClearState() already clears server spray state before a new map's
+		// signon packets arrive. Only reset here if a worldmodel swap somehow
+		// happened without passing through CL_ClearState(), preserving any
+		// sprays already committed for the new map during signon.
+		if (cl_spray_worldmodel != NULL) {
+			CL_SprayClearServerImageCache(true);
+			CL_SprayClearPlaced();
+		}
+		else {
+			cl_spray_worldmodel = cl.worldmodel;
+		}
 	}
 
 	if (cl_spray_show.value <= 0) {
@@ -2245,6 +2864,7 @@ void CL_SpraysAddToScene(void)
 	for (i = 0; i < CL_MAX_SPRAYS; ++i) {
 		any_active |= cl_sprays[i].active;
 	}
+	any_active |= cl_spray_pending.active;
 
 	memset(&preview, 0, sizeof(preview));
 	if (cl_spray_preview_active) {
@@ -2265,6 +2885,7 @@ void CL_SpraysAddToScene(void)
 	for (i = 0; i < CL_MAX_SPRAYS; ++i) {
 		CL_SprayAddToScene(&cl_sprays[i], color);
 	}
+	CL_SprayAddToScene(&cl_spray_pending, color);
 	if (preview.active) {
 		CL_SprayAddToScene(&preview, preview_color);
 	}

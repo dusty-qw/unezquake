@@ -5275,15 +5275,11 @@ void CL_ParseHiddenDataMessage(void)
 			break;
 #ifdef MVD_PEXT1_SPRAYS
 		case mvdhidden_spray:
-		{
-			int end = MSG_GetReadCount() + size;
-
-			CL_SpraysParseServerMessage(true);
-			if (MSG_GetReadCount() < end) {
-				MSG_ReadSkip(end - MSG_GetReadCount());
+			CL_SpraysParseHiddenMessage(size);
+			if (msg_badread) {
+				return;
 			}
 			break;
-		}
 #endif
 		default:
 			MSG_ReadSkip(size);

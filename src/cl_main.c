@@ -1345,6 +1345,7 @@ void CL_ClearState (void)
 	CL_ClearTEnts ();
 	CL_ClearScene ();
 	MenuScene_Invalidate();
+	CL_SpraysDisconnect();
 	Q_free(cl_visents.list);
 	cl_visents.capacity = 0;
 
