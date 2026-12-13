@@ -148,7 +148,7 @@ void Cam_Unlock(void)
 		// its not setinfo extension, but adding new extension just for this is stupid IMO
 		QTV_Cmd_Printf(QTV_EZQUAKE_EXT_SETINFO, "ptrack");
 	}
-	else
+	else if (!cls.demoplayback)
 	{
 		MSG_WriteByte (&cls.netchan.message, clc_stringcmd);
 		MSG_WriteString (&cls.netchan.message, "ptrack");
@@ -182,7 +182,7 @@ void Cam_Lock(int playernum)
 		// its not setinfo extension, but adding new extension just for this is stupid IMO
 		QTV_Cmd_Printf(QTV_EZQUAKE_EXT_SETINFO, st);
 	}
-	else {
+	else if (!cls.demoplayback) {
 		MSG_WriteByte (&cls.netchan.message, clc_stringcmd);
 		MSG_WriteString (&cls.netchan.message, st);
 	}
@@ -543,10 +543,12 @@ void Cam_Track(usercmd_t *cmd)
 		}
 		VectorCopy(player->origin, desired_position);
 		if (memcmp(&desired_position, &self->origin, sizeof(desired_position)) != 0) {
-			MSG_WriteByte (&cls.netchan.message, clc_tmove);
-			MSG_WriteCoord (&cls.netchan.message, desired_position[0]);
-			MSG_WriteCoord (&cls.netchan.message, desired_position[1]);
-			MSG_WriteCoord (&cls.netchan.message, desired_position[2]);
+			if (!cls.demoplayback) {
+				MSG_WriteByte (&cls.netchan.message, clc_tmove);
+				MSG_WriteCoord (&cls.netchan.message, desired_position[0]);
+				MSG_WriteCoord (&cls.netchan.message, desired_position[1]);
+				MSG_WriteCoord (&cls.netchan.message, desired_position[2]);
+			}
 			// move there locally immediately
 			VectorCopy(desired_position, self->origin);
 		}
@@ -557,7 +559,7 @@ void Cam_Track(usercmd_t *cmd)
 		// the player
 		VectorSubtract(desired_position, self->origin, vec);
 		cmd->forwardmove = cmd->sidemove = cmd->upmove = 0;
-		if (VectorLength(vec) > 16) 
+		if (!cls.demoplayback && VectorLength(vec) > 16)
 		{ 
 			// close enough?
 			MSG_WriteByte (&cls.netchan.message, clc_tmove);
