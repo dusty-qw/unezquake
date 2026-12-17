@@ -2844,11 +2844,11 @@ static void CL_EZCSQC_RenderEntity(ezcsqc_entity_t *self)
 				// QMB p_nailtrail follows cl_entities[]; local predictions have embedded centity_t storage.
 			}
 			else {
-				CL_AddParticleTrail(&ent, cent, &cst_lt, &state);
+				CL_AddParticleTrail(&ent, cent, &cst_lt, &state, true);
 			}
 		}
 		else {
-			CL_AddParticleTrail(&ent, cent, &cst_lt, &state);
+			CL_AddParticleTrail(&ent, cent, &cst_lt, &state, true);
 		}
 	}
 
