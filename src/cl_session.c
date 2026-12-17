@@ -24,8 +24,10 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #define _GNU_SOURCE
 #endif
 #include "quakedef.h"
-#include <SDL.h>
-#include <SDL_syswm.h>
+#include <SDL3/SDL.h>
+#if defined(__linux__) && defined(EZ_SDL_X11_SESSIONS)
+#include <X11/Xlib.h>
+#endif
 #include "cl_session.h"
 #include "keys.h"
 #include "input.h"
@@ -36,7 +38,7 @@ void IN_DeactivateMouse(void);
 static cl_session_info_t sessions[CL_MAX_SESSIONS];
 static int local_slot = 1, selected_slot = 1;
 static qbool session_worker, session_coordinator;
-static SDL_atomic_t active = { 1 }; /* Also read by the audio callback. */
+static SDL_AtomicInt active = { 1 }; /* Also read by the audio callback. */
 static SDL_Window *session_window;
 static qbool worker_window_fullscreen;
 static qbool worker_window_minimized;
@@ -54,7 +56,7 @@ static void OnChange_cl_sessions(cvar_t *var, char *value, qbool *cancel)
 		Con_Printf("Restart the client to apply cl_sessions.\n");
 }
 
-#if defined(_WIN32) || (defined(__linux__) && defined(SDL_VIDEO_DRIVER_X11))
+#if defined(_WIN32) || (defined(__linux__) && defined(EZ_SDL_X11_SESSIONS))
 /* cl_sessions as saved in the config; called before CL_Init registers it */
 static qbool Session_Enabled(void)
 {
@@ -73,7 +75,7 @@ int CL_SessionSelected(void) { return selected_slot; }
 int CL_SessionNumber(void) { return local_slot; }
 qbool CL_SessionIsWorker(void) { return session_worker; }
 qbool CL_SessionIsCoordinator(void) { return session_coordinator; }
-qbool CL_SessionIsActive(void) { return SDL_AtomicGet(&active) != 0; }
+qbool CL_SessionIsActive(void) { return SDL_GetAtomicInt(&active) != 0; }
 qbool CL_SessionVideoSuspended(void) { return CL_SessionIsWorker() && !session_window; }
 qbool CL_SessionWindowIsFullscreen(void)
 {
@@ -146,7 +148,7 @@ qbool CL_SessionInfo(int slot, cl_session_info_t *info)
 	return info->exists;
 }
 
-#if defined(_WIN32) || (defined(__linux__) && defined(SDL_VIDEO_DRIVER_X11))
+#if defined(_WIN32) || (defined(__linux__) && defined(EZ_SDL_X11_SESSIONS))
 #ifdef _WIN32
 #include "cl_session_win.h"
 #else
@@ -227,23 +229,48 @@ static void Session_DisableNativeInput(void);
 #endif
 static char pending_caption[SESSION_NOTICE_LENGTH];
 static qbool caption_pending;
-#define SESSION_INPUT_BATCH 64
+#define SESSION_INPUT_BATCH 8
 #define SESSION_INPUT_QUEUE 1024
+/* SDL3 text events contain process-local pointers. Own queued strings and send
+ * their bytes in ordered fragments, including the terminating NUL. */
+typedef struct {
+	SDL_Event event;
+	unsigned int text_length, text_offset;
+	char text[512];
+} session_input_event_t;
+typedef struct {
+	SDL_Event event;
+	char *text;
+} session_queued_event_t;
 /* A separate compact wire packet: never send the HUD snapshot per input event. */
 typedef struct {
 	int type;
 	unsigned int generation, count;
 	qbool focused, minimized, reset;
 	unsigned int modifiers;
-	SDL_Event events[SESSION_INPUT_BATCH];
+	session_input_event_t events[SESSION_INPUT_BATCH];
 } session_input_message_t;
 typedef char session_input_packet_fits[(sizeof(session_input_message_t) <= sizeof(session_message_t)) ? 1 : -1];
-static SDL_Event input_queue[SESSION_INPUT_QUEUE];
+static session_queued_event_t input_queue[SESSION_INPUT_QUEUE];
 static unsigned int input_head, input_count, input_generation;
+static unsigned int input_text_offset;
+static char *received_text;
+static unsigned int received_text_length, received_text_count;
 static qbool input_reset, input_settings_pending, input_settings_valid;
 static session_input_settings_t input_settings;
 static qbool session_hotkeys_enabled = true;
 static qbool session_hotkey_down[CL_MAX_SESSIONS];
+
+static void Session_ClearInputQueue(void)
+{
+	unsigned int i;
+	for (i = 0; i < input_count; ++i) {
+		session_queued_event_t *queued = &input_queue[(input_head + i) % SESSION_INPUT_QUEUE];
+		Q_free(queued->text);
+		queued->text = NULL;
+	}
+	input_head = input_count = input_text_offset = 0;
+}
 
 static enum { VIDEO_IDLE, VIDEO_DETACHING, VIDEO_ATTACHING } video_phase;
 static unsigned int video_generation;
@@ -301,7 +328,7 @@ static void Session_ApplyWindowState(const session_message_t *message)
 		(x != message->x || y != message->y || width != message->width || height != message->height)) {
 		/* Update SDL's local geometry without moving/resizing the native window.
 		 * Only ConfigureNotify is safe: map/state events invoke SDL's fullscreen
-		 * mode management even for SDL_CreateWindowFrom wrappers. */
+		 * mode management even for external-window wrappers. */
 		memset(&event, 0, sizeof(event));
 		event.xconfigure.type = ConfigureNotify;
 		event.xconfigure.display = display;
@@ -386,25 +413,25 @@ static qbool Session_InputEnabled(void)
 static void Session_ResetInput(void)
 {
 	/* Shortcut releases belong to the coordinator and must survive switches. */
-	input_head = input_count = 0;
+	Session_ClearInputQueue();
 	input_reset = true;
 	VID_SessionInputSettings(NULL);
 }
 
 static qbool Session_Hotkey(const SDL_KeyboardEvent *event)
 {
-	int slot = event->keysym.scancode - SDL_SCANCODE_1;
+	int slot = event->scancode - SDL_SCANCODE_1;
 	if (slot < 0 || slot >= CL_MAX_SESSIONS)
 		return false;
 	/* Consume the complete press even if Ctrl was released, the selected
 	 * session changed, or its hotkey preference is now disabled. */
 	if (session_hotkey_down[slot]) {
-		if (event->type == SDL_KEYUP)
+		if (event->type == SDL_EVENT_KEY_UP)
 			session_hotkey_down[slot] = false;
 		return true;
 	}
-	if (event->type != SDL_KEYDOWN || event->repeat || !session_hotkeys_enabled ||
-		!(event->keysym.mod & KMOD_CTRL) || (event->keysym.mod & (KMOD_ALT | KMOD_SHIFT | KMOD_GUI)) ||
+	if (event->type != SDL_EVENT_KEY_DOWN || event->repeat || !session_hotkeys_enabled ||
+		!(event->mod & SDL_KMOD_CTRL) || (event->mod & (SDL_KMOD_ALT | SDL_KMOD_SHIFT | SDL_KMOD_GUI)) ||
 		!Session_InputEnabled() || !CL_SessionWindowIsFocused() || CL_SessionWindowIsMinimized())
 		return false;
 	session_hotkey_down[slot] = true;
@@ -419,30 +446,32 @@ qbool CL_SessionsForwardInput(const SDL_Event *event)
 		return false;
 	memset(&copy, 0, sizeof(copy));
 	switch (event->type) {
-	case SDL_WINDOWEVENT:
-		if (event->window.event == SDL_WINDOWEVENT_FOCUS_LOST || event->window.event == SDL_WINDOWEVENT_MINIMIZED)
+	case SDL_EVENT_WINDOW_FOCUS_LOST: case SDL_EVENT_WINDOW_FOCUS_GAINED:
+	case SDL_EVENT_WINDOW_MINIMIZED: case SDL_EVENT_WINDOW_RESTORED:
+	case SDL_EVENT_WINDOW_MOUSE_ENTER: case SDL_EVENT_WINDOW_MOUSE_LEAVE:
+		if (event->type == SDL_EVENT_WINDOW_FOCUS_LOST || event->type == SDL_EVENT_WINDOW_MINIMIZED)
 			memset(session_hotkey_down, 0, sizeof(session_hotkey_down));
-		if (event->window.event == SDL_WINDOWEVENT_FOCUS_LOST ||
-			event->window.event == SDL_WINDOWEVENT_FOCUS_GAINED ||
-			event->window.event == SDL_WINDOWEVENT_MINIMIZED ||
-			event->window.event == SDL_WINDOWEVENT_RESTORED) {
-			input_head = input_count = 0;
+		if (event->type == SDL_EVENT_WINDOW_FOCUS_LOST ||
+			event->type == SDL_EVENT_WINDOW_FOCUS_GAINED ||
+			event->type == SDL_EVENT_WINDOW_MINIMIZED ||
+			event->type == SDL_EVENT_WINDOW_RESTORED) {
+			Session_ClearInputQueue();
 			input_reset = true;
 		}
-		if (event->window.event != SDL_WINDOWEVENT_ENTER && event->window.event != SDL_WINDOWEVENT_LEAVE)
+		if (event->type != SDL_EVENT_WINDOW_MOUSE_ENTER && event->type != SDL_EVENT_WINDOW_MOUSE_LEAVE)
 			return false; /* Owner handles geometry/focus; workers receive resets. */
 		copy.window = event->window;
 		break;
-	case SDL_KEYDOWN: case SDL_KEYUP:
+	case SDL_EVENT_KEY_DOWN: case SDL_EVENT_KEY_UP:
 		if (Session_Hotkey(&event->key))
 			return true;
 		copy.key = event->key;
 		break;
-	case SDL_TEXTINPUT: copy.text = event->text; break;
-	case SDL_TEXTEDITING: copy.edit = event->edit; break;
-	case SDL_MOUSEMOTION: copy.motion = event->motion; break;
-	case SDL_MOUSEBUTTONDOWN: case SDL_MOUSEBUTTONUP: copy.button = event->button; break;
-	case SDL_MOUSEWHEEL: copy.wheel = event->wheel; break;
+	case SDL_EVENT_TEXT_INPUT: copy.text = event->text; break;
+	case SDL_EVENT_TEXT_EDITING: copy.edit = event->edit; break;
+	case SDL_EVENT_MOUSE_MOTION: copy.motion = event->motion; break;
+	case SDL_EVENT_MOUSE_BUTTON_DOWN: case SDL_EVENT_MOUSE_BUTTON_UP: copy.button = event->button; break;
+	case SDL_EVENT_MOUSE_WHEEL: copy.wheel = event->wheel; break;
 	default: return false;
 	}
 	if (!Session_InputEnabled() || !CL_SessionWindowIsFocused() || CL_SessionWindowIsMinimized())
@@ -450,10 +479,20 @@ qbool CL_SessionsForwardInput(const SDL_Event *event)
 	if (input_count == SESSION_INPUT_QUEUE) {
 		/* A stalled worker must not retain pressed keys if its input overflows.
 		 * Discard obsolete input and explicitly reset before delivering more. */
-		input_head = input_count = 0;
+		Session_ClearInputQueue();
 		input_reset = true;
 	}
-	input_queue[(input_head + input_count++) % SESSION_INPUT_QUEUE] = copy;
+	session_queued_event_t *queued = &input_queue[(input_head + input_count++) % SESSION_INPUT_QUEUE];
+	queued->text = NULL;
+	if (copy.type == SDL_EVENT_TEXT_INPUT || copy.type == SDL_EVENT_TEXT_EDITING) {
+		const char *text = copy.type == SDL_EVENT_TEXT_INPUT ? copy.text.text : copy.edit.text;
+		queued->text = Q_strdup(text ? text : "");
+		if (copy.type == SDL_EVENT_TEXT_INPUT)
+			copy.text.text = NULL;
+		else
+			copy.edit.text = NULL;
+	}
+	queued->event = copy;
 	return true;
 }
 
@@ -462,21 +501,36 @@ static void Session_FlushInput(void)
 	session_input_message_t packet;
 	unsigned int i;
 	if (!Session_InputEnabled()) {
-		input_head = input_count = 0;
+		Session_ClearInputQueue();
 		return;
 	}
 	while (input_count || input_reset) {
 		memset(&packet, 0, sizeof(packet));
 		packet.type = SESSION_INPUT;
 		packet.generation = input_generation;
-		packet.count = min(input_count, SESSION_INPUT_BATCH);
+		unsigned int consumed = 0, text_offset = input_text_offset;
+		while (consumed < input_count && packet.count < SESSION_INPUT_BATCH) {
+			session_queued_event_t *queued = &input_queue[(input_head + consumed) % SESSION_INPUT_QUEUE];
+			session_input_event_t *wire = &packet.events[packet.count++];
+			wire->event = queued->event;
+			if (queued->text) {
+				unsigned int length = strlen(queued->text) + 1;
+				unsigned int bytes = min(length - text_offset, sizeof(wire->text));
+				wire->text_length = length;
+				wire->text_offset = text_offset;
+				memcpy(wire->text, queued->text + text_offset, bytes);
+				text_offset += bytes;
+				if (text_offset < length)
+					continue;
+			}
+			++consumed;
+			text_offset = 0;
+		}
 		packet.focused = CL_SessionWindowIsFocused();
 		packet.minimized = CL_SessionWindowIsMinimized();
 		packet.reset = input_reset;
 		packet.modifiers = VID_InputModifiers();
-		for (i = 0; i < packet.count; ++i)
-			packet.events[i] = input_queue[(input_head + i) % SESSION_INPUT_QUEUE];
-		int size = offsetof(session_input_message_t, events) + packet.count * sizeof(SDL_Event);
+		int size = offsetof(session_input_message_t, events) + packet.count * sizeof(packet.events[0]);
 #ifdef _WIN32
 		qbool sent = Session_WinSend(workers[selected_slot - 1].fd, &packet, size);
 #else
@@ -484,8 +538,14 @@ static void Session_FlushInput(void)
 #endif
 		if (!sent)
 			break; /* Retain the complete ordered batch until the pipe has space. */
-		input_head = (input_head + packet.count) % SESSION_INPUT_QUEUE;
-		input_count -= packet.count;
+		for (i = 0; i < consumed; ++i) {
+			session_queued_event_t *queued = &input_queue[(input_head + i) % SESSION_INPUT_QUEUE];
+			Q_free(queued->text);
+			queued->text = NULL;
+		}
+		input_head = (input_head + consumed) % SESSION_INPUT_QUEUE;
+		input_count -= consumed;
+		input_text_offset = text_offset;
 		input_reset = false;
 	}
 }
@@ -519,19 +579,56 @@ static void Session_ReceiveInput(const session_message_t *message, int bytes)
 	memcpy(&packet, message, bytes);
 	if (!CL_SessionIsActive() || video_detached || packet.generation != input_generation ||
 		packet.count > SESSION_INPUT_BATCH ||
-		bytes != offsetof(session_input_message_t, events) + packet.count * sizeof(SDL_Event))
+		bytes != offsetof(session_input_message_t, events) + packet.count * sizeof(packet.events[0]))
 		return;
 	worker_window_focused = packet.focused;
 	worker_window_minimized = packet.minimized;
 	VID_SessionInputState(packet.focused, packet.minimized, packet.reset, packet.modifiers);
-	if (packet.focused && !packet.minimized)
-		for (i = 0; i < packet.count; ++i)
-			VID_SessionInputEvent(&packet.events[i]);
+	if (packet.reset || !packet.focused || packet.minimized) {
+		Q_free(received_text);
+		received_text = NULL;
+		received_text_length = received_text_count = 0;
+	}
+	if (packet.focused && !packet.minimized) {
+		for (i = 0; i < packet.count; ++i) {
+			const session_input_event_t *wire = &packet.events[i];
+			SDL_Event event = wire->event;
+			if (event.type == SDL_EVENT_TEXT_INPUT || event.type == SDL_EVENT_TEXT_EDITING) {
+				if (!wire->text_length || wire->text_offset >= wire->text_length)
+					continue;
+				if (!wire->text_offset) {
+					Q_free(received_text);
+					received_text = Q_malloc(wire->text_length);
+					received_text_length = wire->text_length;
+					received_text_count = 0;
+				}
+				if (!received_text || received_text_length != wire->text_length ||
+					received_text_count != wire->text_offset)
+					continue;
+				unsigned int bytes = min(wire->text_length - wire->text_offset, sizeof(wire->text));
+				memcpy(received_text + received_text_count, wire->text, bytes);
+				received_text_count += bytes;
+				if (received_text_count < received_text_length)
+					continue;
+				received_text[received_text_length - 1] = '\0';
+				if (event.type == SDL_EVENT_TEXT_INPUT)
+					event.text.text = received_text;
+				else
+					event.edit.text = received_text;
+				VID_SessionInputEvent(&event);
+				Q_free(received_text);
+				received_text = NULL;
+				received_text_length = received_text_count = 0;
+			} else {
+				VID_SessionInputEvent(&event);
+			}
+		}
+	}
 }
 
 void CL_SessionsWait(void)
 {
-	if (SDL_HasEvents(SDL_FIRSTEVENT, SDL_LASTEVENT))
+	if (SDL_HasEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST))
 		return;
 #ifdef _WIN32
 	intptr_t processes[CL_MAX_SESSIONS];
@@ -651,8 +748,11 @@ void CL_SessionDropFile(const char *path)
 
 static void Session_ReleaseInput(void)
 {
+	Q_free(received_text);
+	received_text = NULL;
+	received_text_length = received_text_count = 0;
 	VID_SessionRelease();
-	SDL_AtomicSet(&active, 0);
+	SDL_SetAtomicInt(&active, 0);
 	IN_DeactivateMouse();
 	S_StopAllSounds();
 #ifdef _WIN32
@@ -715,7 +815,7 @@ void CL_SessionsEarlyInit(void)
 	fcntl(coordinator_fd, F_SETFD, FD_CLOEXEC);
 #endif
 	session_worker = true;
-	SDL_AtomicSet(&active, 0);
+	SDL_SetAtomicInt(&active, 0);
 }
 
 SDL_Window *CL_SessionCreateWindow(void)
@@ -726,21 +826,30 @@ SDL_Window *CL_SessionCreateWindow(void)
 	/* Every engine presents to the original top-level drawable. Child windows
 	 * can be composited at a different cadence even when their swap FPS is high.
 	 * SDL's foreign-window wrapper never destroys the owner's native window. */
-	SDL_SetHint(SDL_HINT_VIDEO_FOREIGN_WINDOW_OPENGL, "1");
-	return SDL_CreateWindowFrom((void *)parent_window);
+	SDL_PropertiesID props = SDL_CreateProperties();
+	SDL_Window *window;
+	/* The coordinator owns input, including exclusive XI2 subscriptions.
+	 * Disable SDL's input setup before wrapping the shared window: clearing
+	 * subscriptions afterwards is too late to prevent an X11 BadAccess. */
+	SDL_SetHintWithPriority(SDL_HINT_VIDEO_X11_EXTERNAL_WINDOW_INPUT, "0", SDL_HINT_OVERRIDE);
+	SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_X11_WINDOW_NUMBER, parent_window);
+	SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_OPENGL_BOOLEAN, true);
+	window = SDL_CreateWindowWithProperties(props);
+	SDL_DestroyProperties(props);
+	return window;
 #endif
 }
 
 #ifndef _WIN32
 static void Session_DisableNativeInput(void)
 {
-	/* Foreign render wrappers must not participate in input. Clear any XI2
-	 * subscriptions selected by SDL2 or sdl2-compat as well as core events. */
+	/* Foreign render wrappers must not participate in input. Clear XI2
+	 * subscriptions as well as core events. */
 	static void *xi;
 	if (!xi)
 		xi = SDL_LoadObject("libXi.so.6");
 	if (xi) {
-		int (*select_events)(Display *, Window, XIEventMask *, int) = SDL_LoadFunction(xi, "XISelectEvents");
+		int (*select_events)(Display *, Window, XIEventMask *, int) = (int (*)(Display *, Window, XIEventMask *, int))SDL_LoadFunction(xi, "XISelectEvents");
 		XIEventMask masks[] = { { XIAllDevices, 0, NULL }, { XIAllMasterDevices, 0, NULL } };
 		if (select_events)
 			select_events(display, parent_window, masks, 2);
@@ -762,10 +871,11 @@ void CL_SessionsAttachWindow(SDL_Window *window)
 			Sys_Error("Cannot publish session drawable: %s", SDL_GetError());
 	}
 #else
-	SDL_SysWMinfo wm;
+	SDL_PropertiesID props = SDL_GetWindowProperties(window);
 	session_window = window;
-	SDL_VERSION(&wm.version);
-	if (!SDL_GetWindowWMInfo(window, &wm) || wm.subsystem != SDL_SYSWM_X11) {
+	display = SDL_GetPointerProperty(props, SDL_PROP_WINDOW_X11_DISPLAY_POINTER, NULL);
+	parent_window = SDL_GetNumberProperty(props, SDL_PROP_WINDOW_X11_WINDOW_NUMBER, 0);
+	if (!display || !parent_window) {
 		if (CL_SessionIsWorker())
 			Sys_Error("Shared-window sessions require SDL's X11 video driver");
 		return;
@@ -773,7 +883,7 @@ void CL_SessionsAttachWindow(SDL_Window *window)
 	if (!xlib)
 		xlib = SDL_LoadObject("libX11.so.6");
 #define SESSION_X_LOAD(name) do { \
-	session_##name = SDL_LoadFunction(xlib, #name); \
+	session_##name = (__typeof__(session_##name))SDL_LoadFunction(xlib, #name); \
 	if (!session_##name) Sys_Error("Sessions: missing %s", #name); \
 } while (0)
 	if (!xlib)
@@ -783,8 +893,6 @@ void CL_SessionsAttachWindow(SDL_Window *window)
 	SESSION_X_LOAD(XPending);
 	SESSION_X_LOAD(XPutBackEvent);
 #undef SESSION_X_LOAD
-	display = wm.info.x11.display;
-	parent_window = wm.info.x11.window;
 	if (CL_SessionIsWorker())
 		Session_DisableNativeInput();
 	session_XSync(display, False);
@@ -887,9 +995,9 @@ static qbool Session_Start(int slot)
 	for (env_count = 0; environ[env_count]; ++env_count) { }
 	child_env = Q_malloc((env_count + 3) * sizeof(*child_env));
 	for (result = 0, env_count = 0; environ[result]; ++result)
-		if (strncmp(environ[result], "SDL_VIDEODRIVER=", 16))
+		if (strncmp(environ[result], "SDL_VIDEO_DRIVER=", 17))
 			child_env[env_count++] = environ[result];
-	child_env[env_count++] = "SDL_VIDEODRIVER=x11";
+	child_env[env_count++] = "SDL_VIDEO_DRIVER=x11";
 	child_env[env_count] = NULL;
 	result = posix_spawn(&worker->pid, loader ? loader : executable, &actions, NULL, argv, child_env);
 	Q_free(argv);
@@ -922,8 +1030,9 @@ qbool CL_SessionsInitCoordinator(void)
 		return false;
 	if (!Session_Enabled())
 		return false;
-	if (SDL_InitSubSystem(SDL_INIT_VIDEO) != 0)
-		Sys_Error("Couldn't initialize SDL video: %s", SDL_GetError());
+	/* Apply video hints before SDL initializes a backend, even when it falls
+	 * back to the single-process client (for example, on Wayland). */
+	VID_SDL_InitSubSystem();
 	/* Other backends retain the ordinary single-process client. */
 #ifdef _WIN32
 	if (strcmp(SDL_GetCurrentVideoDriver(), "windows"))
@@ -938,7 +1047,7 @@ qbool CL_SessionsInitCoordinator(void)
 #endif
 	session_coordinator = true;
 	local_slot = selected_slot = 0;
-	SDL_AtomicSet(&active, 0);
+	SDL_SetAtomicInt(&active, 0);
 	for (i = 0; i < CL_MAX_SESSIONS; ++i)
 		workers[i].fd = -1;
 	atexit(CL_SessionsShutdown);
@@ -1285,7 +1394,7 @@ void CL_SessionsFrame(void)
 				VID_SessionActivate();
 				selected_slot = local_slot;
 				S_StopAllSounds();
-				SDL_AtomicSet(&active, 1);
+				SDL_SetAtomicInt(&active, 1);
 				VID_SessionInputState(message.focused, message.minimized, true, message.modifiers);
 				/* Another engine may have changed the shared title since we last
 				 * ran, even if our cached server status is unchanged. */
@@ -1492,6 +1601,9 @@ void CL_SessionsShutdown(void)
 	if (shutting_down)
 		return;
 	shutting_down = true;
+	Session_ClearInputQueue();
+	Q_free(received_text);
+	received_text = NULL;
 	if (CL_SessionIsWorker()) {
 		Session_ClosePipe(coordinator_fd);
 		coordinator_fd = -1;

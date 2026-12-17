@@ -415,7 +415,13 @@ check_dependency(FreeType "freetype2"  "Freetype"           "Freetype::Freetype"
 check_dependency(JPEG     "libjpeg"    "JPEG"               "JPEG::JPEG"                   REQUIRED)
 check_dependency(Jansson  "jansson"    "jansson"            "jansson::jansson"             REQUIRED)
 check_dependency(PNG      "libpng"     "PNG"                "PNG::PNG"                     REQUIRED)
-check_dependency(SDL2     "sdl2"       "SDL2"               "SDL2::SDL2-static"            REQUIRED)
+# Integer wheel ticks require SDL 3.2.12; macOS also uses the press-and-hold
+# hint added in 3.4.0. The vcpkg overlay pins a newer version on all platforms.
+set(SDL3_MIN_VERSION "3.2.12")
+if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+    set(SDL3_MIN_VERSION "3.4.0")
+endif()
+check_dependency(SDL3     "sdl3>=${SDL3_MIN_VERSION}" "SDL3" "SDL3::SDL3-static"           REQUIRED)
 check_dependency(SndFile  "sndfile"    "SndFile"            "SndFile::sndfile"             REQUIRED)
 if(ENABLE_SPEEX)
     # Voice chat sends with Opus and also supports Speex from older clients.
@@ -956,7 +962,7 @@ set(imgui
         ${IMGUI_DIR}/imgui_draw.cpp
         ${IMGUI_DIR}/imgui_tables.cpp
         ${IMGUI_DIR}/imgui_widgets.cpp
-        ${IMGUI_DIR}/backends/imgui_impl_sdl2.cpp
+        ${IMGUI_DIR}/backends/imgui_impl_sdl3.cpp
         ${IMGUI_DIR}/backends/imgui_impl_opengl2.cpp
         ${IMGUI_DIR}/backends/imgui_impl_opengl3.cpp
         ${IMGUI_DIR}/imgui.h
@@ -1073,6 +1079,16 @@ target_include_directories(unezquake PRIVATE
         $<$<BOOL:${ENABLE_DISCORD}>:${DISCORD_INCLUDE_DIR}>
 )
 
+# SDL3 does not expose its backend configuration in public headers. Shared
+# sessions load Xlib dynamically and need X11/XInput headers only at build time.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    find_package(X11 QUIET)
+    if(X11_FOUND AND X11_Xi_FOUND)
+        target_compile_definitions(unezquake PRIVATE EZ_SDL_X11_SESSIONS)
+        target_include_directories(unezquake PRIVATE ${X11_INCLUDE_DIR} ${X11_Xi_INCLUDE_PATH})
+    endif()
+endif()
+
 target_compile_definitions(unezquake PRIVATE
         BUILDSTRING="${CMAKE_SYSTEM_NAME}"
         CPUSTRING="${CMAKE_SYSTEM_PROCESSOR}"
@@ -1126,7 +1142,7 @@ target_link_libraries(unezquake PRIVATE
         Dep::Expat
         Dep::JPEG
         Dep::PCRE2
-        Dep::SDL2
+        Dep::SDL3
         Dep::Jansson
         Dep::SndFile
         Dep::PNG

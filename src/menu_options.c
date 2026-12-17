@@ -246,10 +246,6 @@ const char* s_khz_enum[] = {
 	,"48 kHz", "48"
 #endif
 };
-const char* s_desired_samples_enum[] = {
-	"(default)", "0", "128", "128", "256", "256", "512", "512", "1024", "1024"
-};
-
 const char* cl_nolerp_enum[] = {"on", "off"};
 const char *mediaroot_enum[] = { "relative to exe", "relative to home", "full path" };
 const char *teamforceskins_enum[] = { "off", "use player's name", "use player's userid", "set t1, t2, t3, ..." };
@@ -487,13 +483,12 @@ menu_system_settings_t mss_previous;
 // will apply given video settings
 static void ApplyVideoSettings(const menu_system_settings_t *s)
 {
-	const SDL_DisplayMode *current;
+	int width, height, refresh_rate;
 
-	current = VID_GetDisplayMode(s->res);
-	if (current != NULL) {
-		Cvar_SetValue(&vid_width, current->w);
-		Cvar_SetValue(&vid_height, current->h);
-		Cvar_SetValue(&r_displayRefresh, current->refresh_rate);
+	if (VID_GetModeInfo(s->res, &width, &height, &refresh_rate)) {
+		Cvar_SetValue(&vid_width, width);
+		Cvar_SetValue(&vid_height, height);
+		Cvar_SetValue(&r_displayRefresh, refresh_rate);
 	}
 
 	Cvar_SetValue(&r_colorbits, s->bpp);
@@ -543,11 +538,9 @@ const char* BitDepthRead(void)
 const char* ResolutionRead(void)
 {
 	static char buf[64];
-	const SDL_DisplayMode *mode;
-	int refresh_rate;
+	int width, height, refresh_rate;
 
-	mode = VID_GetDisplayMode(mss_selected.res);
-	if (mode == NULL) {
+	if (!VID_GetModeInfo(mss_selected.res, &width, &height, &refresh_rate)) {
 		// Desktop and custom window sizes may not appear in the display-mode list.
 		refresh_rate = VID_GetCurrentRefreshRate();
 		if (refresh_rate > 0) {
@@ -559,7 +552,7 @@ const char* ResolutionRead(void)
 		return buf;
 	}
 
-	snprintf(buf, sizeof(buf), "%dx%d@%dHz", mode->w, mode->h, mode->refresh_rate);
+	snprintf(buf, sizeof(buf), "%dx%d@%dHz", width, height, refresh_rate);
 		
 	return buf;
 }
@@ -1372,7 +1365,6 @@ setting settsystem_arr[] = {
 	ADDSET_BOOL		("Sounds When Minimized", sys_inactivesound),
 	ADDSET_BASIC_SECTION(),
 	ADDSET_ENUM 	("Quality", s_khz, s_khz_enum),
-	ADDSET_ENUM 	("Buffer size", s_desiredsamples, s_desired_samples_enum),
 
 	//Connection
 	ADDSET_SEPARATOR("Connection"),

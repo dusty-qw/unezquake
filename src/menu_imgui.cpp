@@ -24,8 +24,8 @@ See the GNU General Public License for more details.
 // window's framebuffer. ImGui's OpenGL backends save and restore the GL state
 // they touch, so the engine's state caching isn't disturbed.
 
-#include <SDL.h>
-#include <SDL_opengl.h>
+#include <SDL3/SDL.h>
+#include <SDL3/SDL_opengl.h>
 
 #include <algorithm>
 #include <cctype>
@@ -41,7 +41,7 @@ See the GNU General Public License for more details.
 
 #include "imgui.h"
 #include "imgui_internal.h"
-#include "imgui_impl_sdl2.h"
+#include "imgui_impl_sdl3.h"
 #include "fonts/oxanium.h"
 #include "fonts/menu_fonts.h"
 #include "imgui_impl_opengl2.h"
@@ -49,7 +49,7 @@ See the GNU General Public License for more details.
 
 #include "menu_ui_bridge.h"
 
-ImGuiKey ImGui_ImplSDL2_KeyEventToImGuiKey(SDL_Keycode keycode, SDL_Scancode scancode);
+ImGuiKey ImGui_ImplSDL3_KeyEventToImGuiKey(SDL_Keycode keycode, SDL_Scancode scancode);
 
 #ifndef GL_FRAMEBUFFER_SRGB
 #define GL_FRAMEBUFFER_SRGB 0x8DB9
@@ -113,6 +113,8 @@ struct Backend {
 	Uint64 input_time = 0;
 	std::string clipboard;
 	SDL_Rect ime_rect = { 0, 0, 1, 1 };
+	unsigned int mouse_buttons_down = 0;
+	int mouse_leave_frame = 0;
 	bool initialised = false;
 	bool modern = false;           // OpenGL3 backend (GL 3.0+), otherwise OpenGL2 fixed function
 	bool was_open = false;
@@ -2581,10 +2583,10 @@ void RenderDrawData()
 void ForwardedModifiers(unsigned int modifiers)
 {
 	ImGuiIO &io = ImGui::GetIO();
-	io.AddKeyEvent(ImGuiMod_Ctrl, (modifiers & KMOD_CTRL) != 0);
-	io.AddKeyEvent(ImGuiMod_Shift, (modifiers & KMOD_SHIFT) != 0);
-	io.AddKeyEvent(ImGuiMod_Alt, (modifiers & KMOD_ALT) != 0);
-	io.AddKeyEvent(ImGuiMod_Super, (modifiers & KMOD_GUI) != 0);
+	io.AddKeyEvent(ImGuiMod_Ctrl, (modifiers & SDL_KMOD_CTRL) != 0);
+	io.AddKeyEvent(ImGuiMod_Shift, (modifiers & SDL_KMOD_SHIFT) != 0);
+	io.AddKeyEvent(ImGuiMod_Alt, (modifiers & SDL_KMOD_ALT) != 0);
+	io.AddKeyEvent(ImGuiMod_Super, (modifiers & SDL_KMOD_GUI) != 0);
 }
 
 const char *ForwardedClipboardGet(ImGuiContext *)
@@ -2609,25 +2611,25 @@ void ForwardedEvent(const SDL_Event *event)
 {
 	ImGuiIO &io = ImGui::GetIO();
 	switch (event->type) {
-	case SDL_KEYDOWN:
-	case SDL_KEYUP: {
-		ForwardedModifiers(event->key.keysym.mod);
-		ImGuiKey key = ImGui_ImplSDL2_KeyEventToImGuiKey(event->key.keysym.sym, event->key.keysym.scancode);
+	case SDL_EVENT_KEY_DOWN:
+	case SDL_EVENT_KEY_UP: {
+		ForwardedModifiers(event->key.mod);
+		ImGuiKey key = ImGui_ImplSDL3_KeyEventToImGuiKey(event->key.key, event->key.scancode);
 		if (key != ImGuiKey_None) {
-			io.AddKeyEvent(key, event->type == SDL_KEYDOWN);
-			io.SetKeyEventNativeData(key, event->key.keysym.sym, event->key.keysym.scancode, event->key.keysym.scancode);
+			io.AddKeyEvent(key, event->type == SDL_EVENT_KEY_DOWN);
+			io.SetKeyEventNativeData(key, event->key.key, event->key.scancode, event->key.scancode);
 		}
 		break;
 	}
-	case SDL_TEXTINPUT:
+	case SDL_EVENT_TEXT_INPUT:
 		io.AddInputCharactersUTF8(event->text.text);
 		break;
-	case SDL_MOUSEMOTION:
+	case SDL_EVENT_MOUSE_MOTION:
 		io.AddMouseSourceEvent(event->motion.which == SDL_TOUCH_MOUSEID ? ImGuiMouseSource_TouchScreen : ImGuiMouseSource_Mouse);
 		io.AddMousePosEvent((float)event->motion.x, (float)event->motion.y);
 		break;
-	case SDL_MOUSEBUTTONDOWN:
-	case SDL_MOUSEBUTTONUP: {
+	case SDL_EVENT_MOUSE_BUTTON_DOWN:
+	case SDL_EVENT_MOUSE_BUTTON_UP: {
 		int button = -1;
 		switch (event->button.button) {
 		case SDL_BUTTON_LEFT: button = 0; break;
@@ -2639,33 +2641,93 @@ void ForwardedEvent(const SDL_Event *event)
 		io.AddMouseSourceEvent(event->button.which == SDL_TOUCH_MOUSEID ? ImGuiMouseSource_TouchScreen : ImGuiMouseSource_Mouse);
 		io.AddMousePosEvent((float)event->button.x, (float)event->button.y);
 		if (button >= 0)
-			io.AddMouseButtonEvent(button, event->type == SDL_MOUSEBUTTONDOWN);
+			io.AddMouseButtonEvent(button, event->type == SDL_EVENT_MOUSE_BUTTON_DOWN);
 		break;
 	}
-	case SDL_MOUSEWHEEL:
-#if SDL_VERSION_ATLEAST(2, 0, 18)
-		io.AddMouseWheelEvent(-event->wheel.preciseX, event->wheel.preciseY);
-#else
-		io.AddMouseWheelEvent(-(float)event->wheel.x, (float)event->wheel.y);
-#endif
+	case SDL_EVENT_MOUSE_WHEEL:
+		io.AddMouseWheelEvent(-event->wheel.x, event->wheel.y);
 		break;
-	case SDL_WINDOWEVENT:
-		if (event->window.event == SDL_WINDOWEVENT_FOCUS_GAINED)
-			io.AddFocusEvent(true);
-		else if (event->window.event == SDL_WINDOWEVENT_FOCUS_LOST)
-			io.AddFocusEvent(false);
-		else if (event->window.event == SDL_WINDOWEVENT_LEAVE && !ImGui::IsAnyMouseDown())
-			io.AddMousePosEvent(-FLT_MAX, -FLT_MAX);
+	case SDL_EVENT_WINDOW_FOCUS_GAINED:
+		io.AddFocusEvent(true);
+		break;
+	case SDL_EVENT_WINDOW_FOCUS_LOST:
+		io.AddFocusEvent(false);
+		break;
+	case SDL_EVENT_WINDOW_MOUSE_ENTER:
+		backend.mouse_leave_frame = 0;
+		break;
+	case SDL_EVENT_WINDOW_MOUSE_LEAVE:
+		// Button events may still be queued in ImGui. Retain the position
+		// throughout a drag, even when press and leave arrive in one batch.
+		backend.mouse_leave_frame = ImGui::GetFrameCount() + 1;
 		break;
 	}
+}
+
+void ProcessMenuEvent(const SDL_Event *event)
+{
+	if ((event->type == SDL_EVENT_MOUSE_BUTTON_DOWN || event->type == SDL_EVENT_MOUSE_BUTTON_UP) &&
+		event->button.windowID == SDL_GetWindowID(backend.window) &&
+		event->button.button >= SDL_BUTTON_LEFT && event->button.button <= SDL_BUTTON_X2) {
+		unsigned int button = SDL_BUTTON_MASK(event->button.button);
+		if (event->type == SDL_EVENT_MOUSE_BUTTON_DOWN)
+			backend.mouse_buttons_down |= button;
+		else
+			backend.mouse_buttons_down &= ~button;
+	}
+	if (backend.forwarded_input)
+		ForwardedEvent(event);
+	else {
+		// A click can be the first event after releasing relative mode or
+		// reopening the menu, before SDL sends any absolute mouse motion.
+		if ((event->type == SDL_EVENT_MOUSE_BUTTON_DOWN || event->type == SDL_EVENT_MOUSE_BUTTON_UP) &&
+			event->button.windowID == SDL_GetWindowID(backend.window)) {
+			ImGuiIO &io = ImGui::GetIO();
+			io.AddMouseSourceEvent(event->button.which == SDL_TOUCH_MOUSEID ? ImGuiMouseSource_TouchScreen : ImGuiMouseSource_Mouse);
+			io.AddMousePosEvent(event->button.x, event->button.y);
+		}
+		ImGui_ImplSDL3_ProcessEvent(event);
+	}
+}
+
+void ResetPlatformMouseInput()
+{
+	backend.mouse_buttons_down = 0;
+	backend.mouse_leave_frame = 0;
+	if (!backend.forwarded_input) {
+		// Clearing ImGuiIO alone leaves SDL's backend button mask held. Send
+		// releases before the caller clears the queue, and relinquish capture.
+		SDL_Event release = {};
+		release.type = SDL_EVENT_MOUSE_BUTTON_UP;
+		release.button.windowID = SDL_GetWindowID(backend.window);
+		for (int button = SDL_BUTTON_LEFT; button <= SDL_BUTTON_X2; ++button) {
+			release.button.button = (Uint8)button;
+			ImGui_ImplSDL3_ProcessEvent(&release);
+		}
+		SDL_CaptureMouse(false);
+	}
+}
+
+void ResetMenuInput()
+{
+	ResetPlatformMouseInput();
+	ImGuiIO &io = ImGui::GetIO();
+	io.ClearEventsQueue();
+	io.ClearInputKeys();
+	io.ClearInputMouse();
+	ImGui::ClearActiveID();
 }
 
 void ForwardedNewFrame()
 {
 	ImGuiIO &io = ImGui::GetIO();
+	if (backend.mouse_leave_frame && ImGui::GetFrameCount() >= backend.mouse_leave_frame && !backend.mouse_buttons_down) {
+		io.AddMousePosEvent(-FLT_MAX, -FLT_MAX);
+		backend.mouse_leave_frame = 0;
+	}
 	int width, height, drawable_width, drawable_height;
 	SDL_GetWindowSize(backend.window, &width, &height);
-	SDL_GL_GetDrawableSize(backend.window, &drawable_width, &drawable_height);
+	SDL_GetWindowSizeInPixels(backend.window, &drawable_width, &drawable_height);
 	io.DisplaySize = ImVec2((float)width, (float)height);
 	if (width > 0 && height > 0)
 		io.DisplayFramebufferScale = ImVec2((float)drawable_width / width, (float)drawable_height / height);
@@ -2786,6 +2848,8 @@ void MenuUI_VidInit(void *sdl_window, void *gl_context, int gl_major_version, mu
 	backend.forwarded_input = forwarded_input != 0;
 	backend.window = (SDL_Window *)sdl_window;
 	backend.input_time = 0;
+	backend.mouse_buttons_down = 0;
+	backend.mouse_leave_frame = 0;
 	if (backend.forwarded_input) {
 		io.BackendPlatformName = "unezquake_session";
 		io.BackendFlags |= ImGuiBackendFlags_HasMouseCursors;
@@ -2795,7 +2859,7 @@ void MenuUI_VidInit(void *sdl_window, void *gl_context, int gl_major_version, mu
 		platform.Platform_SetImeDataFn = ForwardedIme;
 	}
 	else
-		ImGui_ImplSDL2_InitForOpenGL((SDL_Window *)sdl_window, gl_context);
+		ImGui_ImplSDL3_InitForOpenGL((SDL_Window *)sdl_window, gl_context);
 	if (!backend.modern || !ImGui_ImplOpenGL3_Init(nullptr)) {
 		backend.modern = false;
 		ImGui_ImplOpenGL2_Init();
@@ -2820,7 +2884,7 @@ void MenuUI_VidShutdown(void)
 		ImGui_ImplOpenGL2_Shutdown();
 	}
 	if (!backend.forwarded_input)
-		ImGui_ImplSDL2_Shutdown();
+		ImGui_ImplSDL3_Shutdown();
 	ImGui::DestroyContext();
 	backend.initialised = false;
 	backend.font = nullptr;
@@ -2834,38 +2898,40 @@ mui_bool MenuUI_ProcessEvent(const void *sdl_event)
 
 	if (!backend.initialised)
 		return false;
-	if (event->type == SDL_WINDOWEVENT) {
-		if (backend.forwarded_input)
-			ForwardedEvent(event);
-		else
-			ImGui_ImplSDL2_ProcessEvent(event);
+	if (event->type == SDL_EVENT_WINDOW_FOCUS_LOST) {
+		MenuUI_ResetInput(false, 0);
+		return false;
+	}
+	if (event->type >= SDL_EVENT_WINDOW_FIRST && event->type <= SDL_EVENT_WINDOW_LAST) {
+		ProcessMenuEvent(event);
 		return false;
 	}
 	if (!MUI_MenuIsOpen() || MUI_Settings_IsBinding()) {
-		// the game gets everything (and so does key binding)
+		// Releases must also clear the menu/backend state when binding or
+		// after closing with a button held. Keep binding presses out of ImGui.
+		if ((event->type == SDL_EVENT_MOUSE_BUTTON_UP && backend.mouse_buttons_down) ||
+			(event->type == SDL_EVENT_KEY_UP && MUI_Settings_IsBinding()))
+			ProcessMenuEvent(event);
 		return false;
 	}
 
-	if (backend.forwarded_input)
-		ForwardedEvent(event);
-	else
-		ImGui_ImplSDL2_ProcessEvent(event);
+	ProcessMenuEvent(event);
 	ImGuiIO &io = ImGui::GetIO();
 
 	// Releases always reach the game too, otherwise its key state would think the
 	// key is still held (and ignore the next press as an auto-repeat).
 	switch (event->type) {
-		case SDL_KEYDOWN:
+		case SDL_EVENT_KEY_DOWN:
 			// escape is handled by the menu (back), typing goes to text fields only
-			if (event->key.keysym.sym == SDLK_ESCAPE && !(event->key.keysym.mod & KMOD_SHIFT)) {
+			if (event->key.key == SDLK_ESCAPE && !(event->key.mod & SDL_KMOD_SHIFT)) {
 				return true;
 			}
 			return io.WantTextInput;
-		case SDL_TEXTINPUT:
-		case SDL_TEXTEDITING:
-		case SDL_MOUSEMOTION:
-		case SDL_MOUSEBUTTONDOWN:
-		case SDL_MOUSEWHEEL:
+		case SDL_EVENT_TEXT_INPUT:
+		case SDL_EVENT_TEXT_EDITING:
+		case SDL_EVENT_MOUSE_MOTION:
+		case SDL_EVENT_MOUSE_BUTTON_DOWN:
+		case SDL_EVENT_MOUSE_WHEEL:
 			return true;
 		default:
 			return false;
@@ -2877,10 +2943,7 @@ void MenuUI_ResetInput(mui_bool focused, unsigned int modifiers)
 	if (!backend.initialised)
 		return;
 	ImGuiIO &io = ImGui::GetIO();
-	io.ClearEventsQueue();
-	io.ClearInputKeys();
-	io.ClearInputMouse();
-	ImGui::ClearActiveID();
+	ResetMenuInput();
 	io.AddFocusEvent(focused != 0);
 	ForwardedModifiers(modifiers);
 	MUI_Settings_CancelBinding();
@@ -2890,7 +2953,7 @@ void MenuUI_InputPolicy(menu_ui_input_policy_t *policy)
 {
 	memset(policy, 0, sizeof(*policy));
 	policy->show_cursor = true;
-	policy->cursor_shape = SDL_SYSTEM_CURSOR_ARROW;
+	policy->cursor_shape = SDL_SYSTEM_CURSOR_DEFAULT;
 	policy->ime_w = policy->ime_h = 1;
 	if (!backend.initialised || !MUI_MenuIsOpen())
 		return;
@@ -2898,17 +2961,19 @@ void MenuUI_InputPolicy(menu_ui_input_policy_t *policy)
 	ImGuiMouseCursor cursor = ImGui::GetMouseCursor();
 	policy->show_cursor = !io.MouseDrawCursor && cursor != ImGuiMouseCursor_None;
 	switch (cursor) {
-	case ImGuiMouseCursor_TextInput: policy->cursor_shape = SDL_SYSTEM_CURSOR_IBEAM; break;
-	case ImGuiMouseCursor_ResizeAll: policy->cursor_shape = SDL_SYSTEM_CURSOR_SIZEALL; break;
-	case ImGuiMouseCursor_ResizeNS: policy->cursor_shape = SDL_SYSTEM_CURSOR_SIZENS; break;
-	case ImGuiMouseCursor_ResizeEW: policy->cursor_shape = SDL_SYSTEM_CURSOR_SIZEWE; break;
-	case ImGuiMouseCursor_ResizeNESW: policy->cursor_shape = SDL_SYSTEM_CURSOR_SIZENESW; break;
-	case ImGuiMouseCursor_ResizeNWSE: policy->cursor_shape = SDL_SYSTEM_CURSOR_SIZENWSE; break;
-	case ImGuiMouseCursor_Hand: policy->cursor_shape = SDL_SYSTEM_CURSOR_HAND; break;
-	case ImGuiMouseCursor_NotAllowed: policy->cursor_shape = SDL_SYSTEM_CURSOR_NO; break;
+	case ImGuiMouseCursor_TextInput: policy->cursor_shape = SDL_SYSTEM_CURSOR_TEXT; break;
+	case ImGuiMouseCursor_ResizeAll: policy->cursor_shape = SDL_SYSTEM_CURSOR_MOVE; break;
+	case ImGuiMouseCursor_ResizeNS: policy->cursor_shape = SDL_SYSTEM_CURSOR_NS_RESIZE; break;
+	case ImGuiMouseCursor_ResizeEW: policy->cursor_shape = SDL_SYSTEM_CURSOR_EW_RESIZE; break;
+	case ImGuiMouseCursor_ResizeNESW: policy->cursor_shape = SDL_SYSTEM_CURSOR_NESW_RESIZE; break;
+	case ImGuiMouseCursor_ResizeNWSE: policy->cursor_shape = SDL_SYSTEM_CURSOR_NWSE_RESIZE; break;
+	case ImGuiMouseCursor_Hand: policy->cursor_shape = SDL_SYSTEM_CURSOR_POINTER; break;
+	case ImGuiMouseCursor_NotAllowed: policy->cursor_shape = SDL_SYSTEM_CURSOR_NOT_ALLOWED; break;
 	default: break;
 	}
-	policy->capture_mouse = ImGui::IsAnyMouseDown();
+	// ImGui processes its queue at NewFrame, after the worker publishes this
+	// policy. Use the event state so the owner captures the initial press.
+	policy->capture_mouse = backend.mouse_buttons_down != 0;
 	policy->text_input = io.WantTextInput;
 	policy->ime_x = backend.ime_rect.x; policy->ime_y = backend.ime_rect.y;
 	policy->ime_w = backend.ime_rect.w; policy->ime_h = backend.ime_rect.h;
@@ -2927,6 +2992,7 @@ void MenuUI_Render(void)
 
 	if (!MUI_MenuIsOpen()) {
 		if (backend.was_open) {
+			ResetMenuInput();
 			backend.was_open = false;
 			string_edit_id = 0;
 		}
@@ -2952,7 +3018,7 @@ void MenuUI_Render(void)
 	if (backend.forwarded_input)
 		ForwardedNewFrame();
 	else
-		ImGui_ImplSDL2_NewFrame();
+		ImGui_ImplSDL3_NewFrame();
 	UpdateScale();
 	SelectMenuFont();
 	ImGui::NewFrame();

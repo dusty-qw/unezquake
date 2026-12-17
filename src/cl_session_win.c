@@ -22,8 +22,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #define _WIN32_WINNT 0x0601
 #endif
 #include "quakedef.h"
-#include <SDL.h>
-#include <SDL_syswm.h>
+#include <SDL3/SDL.h>
 #include "cl_session_win.h"
 #include "cl_session.h"
 
@@ -93,7 +92,7 @@ qbool Session_WinValidateWorker(intptr_t pipe, uintptr_t parent, uintptr_t wake)
 	SetHandleInformation(coordinator_wake, HANDLE_FLAG_INHERIT, 0);
 	SetHandleInformation((HANDLE)pipe, HANDLE_FLAG_INHERIT, 0);
 	/* A desktop override must not turn a worker into another SDL backend. */
-	SDL_setenv("SDL_VIDEODRIVER", "windows", 1);
+	SDL_setenv_unsafe("SDL_VIDEO_DRIVER", "windows", 1);
 	return true;
 }
 
@@ -286,25 +285,31 @@ done:
 
 uintptr_t Session_WinPublishWindow(SDL_Window *window)
 {
-	SDL_SysWMinfo wm;
+	SDL_PropertiesID props;
+	HWND hwnd;
+	HDC hdc;
 	int pixel_format;
-	SDL_VERSION(&wm.version);
-	if (!window || !SDL_GetWindowWMInfo(window, &wm) || wm.subsystem != SDL_SYSWM_WINDOWS)
+	if (!window)
+		return 0;
+	props = SDL_GetWindowProperties(window);
+	hwnd = SDL_GetPointerProperty(props, SDL_PROP_WINDOW_WIN32_HWND_POINTER, NULL);
+	hdc = SDL_GetPointerProperty(props, SDL_PROP_WINDOW_WIN32_HDC_POINTER, NULL);
+	if (!hwnd || !hdc)
 		return 0;
 	/* Query SDL's actual DC in the process which selected its format. Publish
 	 * only the numeric index, never a process-local DC or descriptor pointer.
 	 * Window properties disappear with the HWND, including on vid_restart. */
 	SetLastError(ERROR_SUCCESS);
-	pixel_format = GetPixelFormat(wm.info.win.hdc);
+	pixel_format = GetPixelFormat(hdc);
 	if (!pixel_format) {
 		Session_WinError("Coordinator has no selected OpenGL pixel format");
 		return 0;
 	}
-	if (!SetPropA(wm.info.win.window, pixel_format_property, (HANDLE)(INT_PTR)pixel_format)) {
+	if (!SetPropA(hwnd, pixel_format_property, (HANDLE)(INT_PTR)pixel_format)) {
 		Session_WinError("Cannot publish the shared OpenGL pixel format");
 		return 0;
 	}
-	return (uintptr_t)wm.info.win.window;
+	return (uintptr_t)hwnd;
 }
 
 void Session_WinDestroyWindow(SDL_Window *window)
@@ -352,7 +357,7 @@ SDL_Window *Session_WinCreateWindow(uintptr_t parent)
 	}
 	/* No SDL GL window exists in this worker yet. Initialize WGL before any
 	 * pixel-format operations instead of relying on another process's setup. */
-	if (SDL_GL_LoadLibrary(NULL) < 0)
+	if (!SDL_GL_LoadLibrary(NULL))
 		goto failed;
 	render_gl_loaded = true;
 	pixel_format = (int)(INT_PTR)GetPropA(presentation_window, pixel_format_property);
@@ -403,13 +408,18 @@ SDL_Window *Session_WinCreateWindow(uintptr_t parent)
 	render_window = CreateWindowExA(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, class_name, "",
 		WS_POPUP | WS_DISABLED | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
 		origin.x, origin.y, rect.right, rect.bottom, NULL, NULL, wc.hInstance, NULL);
-	if (!render_window || !(render_dc = GetDC(render_window)) ||
-		!SetPixelFormat(render_dc, pixel_format, &format)) {
+	if (!render_window || !(render_dc = GetDC(render_window))) {
 		Session_WinError("Cannot create the private session drawable");
 		goto failed;
 	}
-	SDL_SetHintWithPriority(SDL_HINT_VIDEO_FOREIGN_WINDOW_OPENGL, "1", SDL_HINT_OVERRIDE);
-	window = SDL_CreateWindowFrom(render_window);
+	/* SDL selects the owner's exact format while wrapping this HWND. A pixel
+	 * format can only be set once, so leave the private DC unset until then. */
+	SDL_PropertiesID props = SDL_CreateProperties();
+	SDL_SetPointerProperty(props, SDL_PROP_WINDOW_CREATE_WIN32_HWND_POINTER, render_window);
+	SDL_SetPointerProperty(props, SDL_PROP_WINDOW_CREATE_WIN32_PIXEL_FORMAT_HWND_POINTER, presentation_window);
+	SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_OPENGL_BOOLEAN, true);
+	window = SDL_CreateWindowWithProperties(props);
+	SDL_DestroyProperties(props);
 	if (!window)
 		goto failed;
 	/* A window's pixel format is immutable. SDL may attempt its own format

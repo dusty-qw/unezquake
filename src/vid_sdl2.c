@@ -25,8 +25,11 @@
 
 #include "csqc_client.h"
 
-#include <SDL.h>
-#include <SDL_syswm.h>
+#include <SDL3/SDL.h>
+
+#if defined(__linux__) && defined(EZ_SDL_X11_SESSIONS)
+#include <X11/Xlib.h>
+#endif
 
 #ifdef _WIN32
 #include <windows.h>
@@ -67,10 +70,12 @@ SDL_GLContext GLM_SDL_CreateContext(SDL_Window* window);
 SDL_GLContext GLC_SDL_CreateContext(SDL_Window* window);
 
 #ifdef __linux__
-// This is hack to ignore keyboard events we receive between FOCUS_GAINED & TAKE_FOCUS
+// This is hack to ignore keyboard events we receive along with FOCUS_GAINED
 // Without it the keys you press to switch back to ezQuake will fire, which is probably not desired
+// SDL2 unblocked on TAKE_FOCUS, which SDL3 lacks, so unblock once the event queue that gained focus is drained
 // Affects X11 only - might also be needed on FreeBSD/OSX?
 static qbool block_keyboard_input = false;
+static qbool unblock_keyboard_input = false;
 #endif
 #ifdef __APPLE__
 static int deadkey_modifiers_held_down = 0;
@@ -109,9 +114,10 @@ static qbool session_minimize_pending;
 static int session_minimize_on_focus_loss; /* 0: never, 1: always, 2: SDL auto policy. */
 #endif
 
-#if defined(__linux__) && defined(SDL_VIDEO_DRIVER_X11)
+#if defined(__linux__) && defined(EZ_SDL_X11_SESSIONS)
 static qbool session_swap_control_checked;
-static SDL_SysWMinfo session_swap_wm;
+static Display *session_swap_display;
+static Window session_swap_window;
 static int64_t (*session_swap_msc)(Display *, unsigned long, int64_t, int64_t, int64_t);
 #endif
 static void HandleEvents(void);
@@ -124,8 +130,10 @@ static SDL_GLContext    sdl_context;
 glconfig_t glConfig;
 static qbool mouse_active = false;
 qbool mouseinitialized = false; // unfortunately non static, lame...
-int mx, my;
+float mx, my;
 static int old_x = 0, old_y = 0;
+// Relative motion summed from events, SDL3's own sum is written by its raw input thread on Windows
+static float relative_x = 0, relative_y = 0;
 extern double cursor_x, cursor_y;
 
 qbool ActiveApp = true;
@@ -134,7 +142,15 @@ qbool Minimized = false;
 double vid_vsync_lag;
 double vid_last_swap_time;
 
-static SDL_DisplayMode *modelist;
+typedef struct vid_mode_s {
+	SDL_DisplayMode display_mode;
+	int width;          // rendered size, in pixels
+	int height;
+	int refresh_rate;
+	qbool high_density; // false: rendered in window coordinates, the system scales the frame up
+} vid_mode_t;
+
+static vid_mode_t *modelist;
 static int modelist_count;
 
 qbool vid_initialized = false;
@@ -337,21 +353,25 @@ qbool IN_QuakeMouseCursorRequired(void)
 	return mouse_active && IN_MouseTrackingRequired() && !IN_OSMouseCursorRequired();
 }
 
-static int session_mouse_x, session_mouse_y;
-static int coordinator_cursor_x, coordinator_cursor_y;
+static float session_mouse_x, session_mouse_y;
+static float coordinator_cursor_x, coordinator_cursor_y;
 static qbool coordinator_cursor_valid, coordinator_cursor_restore_pending, coordinator_cursor_sync_pending;
 static qbool coordinator_input_valid;
 static session_input_settings_t coordinator_input, coordinator_applied_input;
 static qbool coordinator_input_applied;
-static SDL_Cursor *coordinator_cursors[SDL_NUM_SYSTEM_CURSORS];
+static SDL_Cursor *coordinator_cursors[SDL_SYSTEM_CURSOR_COUNT];
 
 static void IN_SnapMouseBackToCentre(void)
 {
+	// The mouse is in window coordinates, which aren't pixels on high density displays
+	int width = 0, height = 0;
+
 	if (CL_SessionIsWorker())
 		return;
-	SDL_WarpMouseInWindow(sdl_window, glConfig.vidWidth / 2, glConfig.vidHeight / 2);
-	old_x = glConfig.vidWidth / 2;
-	old_y = glConfig.vidHeight / 2;
+	SDL_GetWindowSize(sdl_window, &width, &height);
+	SDL_WarpMouseInWindow(sdl_window, width / 2, height / 2);
+	old_x = width / 2;
+	old_y = height / 2;
 }
 
 static void in_raw_callback(cvar_t *var, char *value, qbool *cancel)
@@ -395,19 +415,19 @@ static void GrabMouse(qbool grab, qbool raw)
 		IN_SnapMouseBackToCentre();
 	}
 
-#if SDL_VERSION_ATLEAST(2, 0, 16)
-	SDL_SetWindowMouseGrab(sdl_window, grab ? SDL_TRUE : SDL_FALSE);
-#else
-	SDL_SetWindowGrab(sdl_window, grab ? SDL_TRUE : SDL_FALSE);
-#endif
-	SDL_SetRelativeMouseMode((raw && grab) ? SDL_TRUE : SDL_FALSE);
-	SDL_GetRelativeMouseState(NULL, NULL);
+	SDL_SetWindowMouseGrab(sdl_window, grab);
+	SDL_SetWindowRelativeMouseMode(sdl_window, (raw && grab));
+	relative_x = relative_y = 0;
 
 	// never show real cursor in fullscreen (unless the ImGui menus are open)
 	if (IN_IsFullscreen() && !(M_ImGui_IsOpen() && !grab)) {
-		SDL_ShowCursor(SDL_DISABLE);
+		SDL_HideCursor();
 	} else {
-		SDL_ShowCursor(grab ? SDL_DISABLE : SDL_ENABLE);
+		if (grab) {
+			SDL_HideCursor();
+		} else {
+			SDL_ShowCursor();
+		}
 	}
 
 	// Force rewrite of it
@@ -449,13 +469,11 @@ static qbool IN_KeyboardGrabRequired(void)
 
 static void IN_SetKeyboardGrab(qbool grab)
 {
-#if SDL_VERSION_ATLEAST(2, 0, 16)
 	/* Only the coordinator owns native capture for session workers. */
 	if (CL_SessionIsWorker())
 		return;
 	if (sdl_window)
-		SDL_SetWindowKeyboardGrab(sdl_window, grab ? SDL_TRUE : SDL_FALSE);
-#endif
+		SDL_SetWindowKeyboardGrab(sdl_window, grab);
 }
 
 void IN_ActivateMouse(void)
@@ -475,6 +493,11 @@ static void IN_Frame(void)
 	if (!sdl_window) {
 		return;
 	}
+
+	/* SDL3's ImGui backend toggles text input for its fields. Restore the
+	 * engine's continuous text input when returning to the console/game. */
+	if (!CL_SessionIsWorker() && !M_ImGui_IsOpen() && !SDL_TextInputActive(sdl_window))
+		SDL_StartTextInput(sdl_window);
 
 	HandleEvents();
 
@@ -513,7 +536,7 @@ static void IN_Frame(void)
 		GrabMouse(false, in_raw.integer);
 		IN_SetKeyboardGrab(IN_KeyboardGrabRequired());
 		if (CL_SessionIsActive() && M_ImGui_IsOpen()) {
-			SDL_ShowCursor(SDL_ENABLE);
+			SDL_ShowCursor();
 		}
 		return;
 	}
@@ -521,14 +544,16 @@ static void IN_Frame(void)
 		IN_ActivateMouse();
 	}
 
-	if (mouse_active && SDL_GetRelativeMouseMode()) {
+	if (mouse_active && SDL_GetWindowRelativeMouseMode(sdl_window)) {
 #ifdef __APPLE__
 		OSX_Mouse_GetMouseMovement(&mx, &my);
 #else
-		SDL_GetRelativeMouseState(&mx, &my);
+		mx = relative_x;
+		my = relative_y;
 #endif
 	}
-	
+	relative_x = relative_y = 0;
+
 }
 
 void Sys_SendDeferredKeyEvents(void)
@@ -575,28 +600,45 @@ void IN_Restart_f(void)
 	}
 }
 
+// Returns the SDL_DisplayID for a given display index (0-based), or first display on error
+SDL_DisplayID VID_GetDisplayID(int index)
+{
+	int count = 0;
+	SDL_DisplayID *displays = SDL_GetDisplays(&count);
+	SDL_DisplayID id = 0;
+
+	if (displays && count > 0) {
+		id = displays[bound(0, index, count - 1)];
+	}
+	SDL_free(displays);
+	return id;
+}
+
 // Converts co-ordinates for the whole desktop to co-ordinates for a specific display
 static void VID_RelativePositionFromAbsolute(int* x, int* y, int* display)
 {
-	int displays = SDL_GetNumVideoDisplays();
+	int count = 0;
 	int i = 0;
+	SDL_DisplayID *displays = SDL_GetDisplays(&count);
 
-	for (i = 0; i < displays; ++i)
+	for (i = 0; i < count; ++i)
 	{
 		SDL_Rect bounds;
 
-		if (SDL_GetDisplayBounds(i, &bounds) == 0)
+		if (SDL_GetDisplayBounds(displays[i], &bounds))
 		{
 			if (*x >= bounds.x && *x < bounds.x + bounds.w && *y >= bounds.y && *y < bounds.y + bounds.h)
 			{
 				*x = *x - bounds.x;
 				*y = *y - bounds.y;
 				*display = i;
+				SDL_free(displays);
 				return;
 			}
 		}
 	}
 
+	SDL_free(displays);
 	*display = 0;
 }
 
@@ -604,12 +646,14 @@ static void VID_RelativePositionFromAbsolute(int* x, int* y, int* display)
 static void VID_AbsolutePositionFromRelative(int* x, int* y, int* display)
 {
 	SDL_Rect bounds;
-	
+	SDL_DisplayID display_id = VID_GetDisplayID(*display);
+
 	// Try and get bounds for the specified display - default back to main display if there's an issue
-	if (SDL_GetDisplayBounds(*display, &bounds))
+	if (!SDL_GetDisplayBounds(display_id, &bounds))
 	{
 		*display = 0;
-		if (SDL_GetDisplayBounds(*display, &bounds))
+		display_id = VID_GetDisplayID(0);
+		if (!SDL_GetDisplayBounds(display_id, &bounds))
 		{
 			// Still an issue - reset back to top-left of screen
 			Com_Printf("Error detecting resolution...\n");
@@ -645,47 +689,50 @@ void VID_SessionSyncWindowGeometry(int x, int y, int width, int height)
 	}
 }
 
-static void window_event(SDL_WindowEvent *event)
+static void window_event(SDL_Event *event)
 {
 	extern qbool scr_skipupdate;
-	int flags = SDL_GetWindowFlags(sdl_window);
-	if (CL_SessionIsWorker() && (event->event == SDL_WINDOWEVENT_FOCUS_GAINED ||
-		event->event == SDL_WINDOWEVENT_FOCUS_LOST || event->event == SDL_WINDOWEVENT_RESTORED ||
-		event->event == SDL_WINDOWEVENT_MINIMIZED))
+	SDL_WindowFlags flags = SDL_GetWindowFlags(sdl_window);
+	if (CL_SessionIsWorker() && (event->type == SDL_EVENT_WINDOW_FOCUS_GAINED ||
+		event->type == SDL_EVENT_WINDOW_FOCUS_LOST || event->type == SDL_EVENT_WINDOW_RESTORED ||
+		event->type == SDL_EVENT_WINDOW_MINIMIZED))
 		return;
 
-	MenuUI_ProcessEvent(&(SDL_Event) { .window = *event });
+	MenuUI_ProcessEvent(event);
 
-	switch (event->event) {
-		case SDL_WINDOWEVENT_MINIMIZED:
+	switch (event->type) {
+		case SDL_EVENT_WINDOW_MINIMIZED:
 			Minimized = true;
-
-		case SDL_WINDOWEVENT_FOCUS_LOST:
+			/* Fall through */
+		case SDL_EVENT_WINDOW_FOCUS_LOST:
 			ActiveApp = false;
 #ifdef _WIN32
 			if (CL_SessionIsCoordinator() && (flags & SDL_WINDOW_FULLSCREEN) &&
 				!(flags & SDL_WINDOW_MINIMIZED) && session_minimize_on_focus_loss &&
 				(session_minimize_on_focus_loss != 2 ||
-				 (flags & SDL_WINDOW_FULLSCREEN_DESKTOP) != SDL_WINDOW_FULLSCREEN_DESKTOP))
+				 SDL_GetWindowFullscreenMode(sdl_window) != NULL))
 				session_minimize_pending = true;
 #endif
 #ifdef __linux__
 			block_keyboard_input = in_ignore_unfocused_keyb.integer;
+			unblock_keyboard_input = false;
 #endif
 #ifdef _WIN32
 			Sys_ActiveAppChanged ();
 #endif
 			break;
 
-		case SDL_WINDOWEVENT_FOCUS_GAINED:
+		case SDL_EVENT_WINDOW_FOCUS_GAINED:
 #ifdef __linux__
 			if (CL_SessionIsWorker())
 				block_keyboard_input = false;
+			else
+				unblock_keyboard_input = block_keyboard_input;
 #endif
 			if (!CL_SessionIsCoordinator())
 				TP_ExecTrigger("f_focusgained");
 			/* Fall through */
-		case SDL_WINDOWEVENT_RESTORED:
+		case SDL_EVENT_WINDOW_RESTORED:
 			Minimized = CL_SessionIsWorker() && CL_SessionWindowIsMinimized();
 			ActiveApp = (flags & SDL_WINDOW_INPUT_FOCUS) && !Minimized;
 #ifdef _WIN32
@@ -693,7 +740,7 @@ static void window_event(SDL_WindowEvent *event)
 			 * Sampled SDL flags may already reflect later queued events; a later
 			 * focus loss can request minimization again before the queue drains.
 			 * RESTORED alone still requires the window to have input focus. */
-			if (event->event == SDL_WINDOWEVENT_FOCUS_GAINED || ActiveApp)
+			if (event->type == SDL_EVENT_WINDOW_FOCUS_GAINED || ActiveApp)
 				session_minimize_pending = false;
 #endif
 			scr_skipupdate = 0;
@@ -702,11 +749,12 @@ static void window_event(SDL_WindowEvent *event)
 #endif
 			break;
 
-		case SDL_WINDOWEVENT_MOVED:
-			if (!CL_SessionIsWorker() && !(flags & SDL_WINDOW_FULLSCREEN) && r_win_save_pos.integer) {
+		case SDL_EVENT_WINDOW_MOVED:
+			// SDL3 sets the fullscreen flag once the window manager confirms it, so also check the cvar
+			if (!CL_SessionIsWorker() && !(flags & SDL_WINDOW_FULLSCREEN) && !r_fullscreen.integer && r_win_save_pos.integer) {
 				int displayNumber = 0;
-				int x = event->data1;
-				int y = event->data2;
+				int x = event->window.data1;
+				int y = event->window.data2;
 
 				VID_RelativePositionFromAbsolute(&x, &y, &displayNumber);
 
@@ -716,28 +764,23 @@ static void window_event(SDL_WindowEvent *event)
 			}
 			break;
 
-		case SDL_WINDOWEVENT_RESIZED:
-			if (CL_SessionIsWorker() || !(flags & SDL_WINDOW_FULLSCREEN)) {
-				glConfig.vidWidth = event->data1;
-				glConfig.vidHeight = event->data2;
-				if (!CL_SessionIsWorker() && r_win_save_size.integer) {
-					Cvar_LatchedSetValue(&vid_win_width, event->data1);
-					Cvar_LatchedSetValue(&vid_win_height, event->data2);
-				}
-				if (!CL_SessionIsCoordinator() && (!r_conwidth.integer || !r_conheight.integer))
-					VID_UpdateConRes();
+		case SDL_EVENT_WINDOW_RESIZED:
+			// Saved sizes are pixels; a separate pixel-size event handles rendering.
+			break;
+		case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
+			// The fullscreen size can arrive after the first frame, so follow it in fullscreen too
+			glConfig.vidWidth = event->window.data1;
+			glConfig.vidHeight = event->window.data2;
+			if (!CL_SessionIsWorker() && !(flags & SDL_WINDOW_FULLSCREEN) && !r_fullscreen.integer && r_win_save_size.integer) {
+				Cvar_LatchedSetValue(&vid_win_width, event->window.data1);
+				Cvar_LatchedSetValue(&vid_win_height, event->window.data2);
 			}
+			if (!CL_SessionIsCoordinator() && (!r_conwidth.integer || !r_conheight.integer))
+				VID_UpdateConRes();
 			if (renderer.InvalidateViewport)
 				renderer.InvalidateViewport();
 			break;
 
-#ifdef __linux__
-		case SDL_WINDOWEVENT_TAKE_FOCUS:
-			// On X, sequence is FOCUS_GAINED, [Keyboard 'down' events], TAKE_FOCUS
-			// On Windows, it's just FOCUS_GAINED then TAKE_FOCUS, so nothing to block really
-			block_keyboard_input = false;
-			break;
-#endif
 	}
 }
 
@@ -815,14 +858,20 @@ byte Key_CharacterToQuakeCode(char ch)
 	// Uses fact that SDLK_a == 'a'... is this okay?
 	
 	// Convert from key-code to scan-code to see what physical button they pressed
-	int scancode = SDL_GetScancodeFromKey(ch);
+	SDL_Keymod modstate = SDL_KMOD_NONE;
+	int scancode = SDL_GetScancodeFromKey(ch, &modstate);
+
+	// SDL3 also finds characters typed with Shift or AltGr, which are not the key itself
+	if (modstate != SDL_KMOD_NONE) {
+		scancode = SDL_SCANCODE_UNKNOWN;
+	}
 
 	return Key_ScancodeToQuakeCode(scancode);
 }
 
 wchar Key_Event_TextInput(wchar unichar);
 
-static void keyb_textinputevent(char* text)
+static void keyb_textinputevent(const char* text)
 {
 	int i = 0;
 	int len = 0;
@@ -851,7 +900,7 @@ static void keyb_textinputevent(char* text)
 	len = strlen(text);
 	for (i = 0; i < len; ++i)
 	{
-		unichar = TextEncodingDecodeUTF8(text, &i);
+		unichar = TextEncodingDecodeUTF8((char*)text, &i);
 
 		if (unichar)
 			Key_Event_TextInput(unichar);
@@ -860,7 +909,7 @@ static void keyb_textinputevent(char* text)
 
 static void keyb_event(SDL_KeyboardEvent *event)
 {
-	byte result = Key_ScancodeToQuakeCode(event->keysym.scancode);
+	byte result = Key_ScancodeToQuakeCode(event->scancode);
 	if (!CL_SessionIsActive())
 		return;
 
@@ -870,32 +919,33 @@ static void keyb_event(SDL_KeyboardEvent *event)
 		int left_alt = (in_ignore_deadkeys.integer == 2 ? SDLK_LALT : SDLK_LGUI);
 		int right_alt = (in_ignore_deadkeys.integer == 2 ? SDLK_RALT : SDLK_RGUI);
 
-		if (event->keysym.sym == left_alt) {
+		if (event->key == left_alt) {
 			deadkey_modifiers_held_down ^= APPLE_LALT_HELD_DOWN;
-			deadkey_modifiers_held_down |= (event->state ? APPLE_LALT_HELD_DOWN : 0);
+			deadkey_modifiers_held_down |= (event->down ? APPLE_LALT_HELD_DOWN : 0);
 		}
-		else if (event->keysym.sym == right_alt) {
+		else if (event->key == right_alt) {
 			deadkey_modifiers_held_down ^= APPLE_RALT_HELD_DOWN;
-			deadkey_modifiers_held_down |= (event->state ? APPLE_RALT_HELD_DOWN : 0);
+			deadkey_modifiers_held_down |= (event->down ? APPLE_RALT_HELD_DOWN : 0);
 		}
 	}
 #endif
 
 	if (result == 0) {
-		Com_DPrintf("%s: unknown scancode %d\n", __func__, event->keysym.scancode);
+		Com_DPrintf("%s: unknown scancode %d\n", __func__, event->scancode);
 		return;
 	}
 
 #ifdef __linux__
-	if (block_keyboard_input) {
-		Com_DPrintf("%s: scan-code %d, qchar %d: suppressed\n", __func__, event->keysym.scancode, result);
+	// Let key-ups through, SDL3 releases held keys after FOCUS_LOST and blocking those leaves keys stuck
+	if (block_keyboard_input && event->down) {
+		Com_DPrintf("%s: scan-code %d, qchar %d: suppressed\n", __func__, event->scancode, result);
 		return;
 	}
 #endif
-	Key_Event(result, event->state);
+	Key_Event(result, event->down);
 	/* Reconcile left/right modifiers after Key_Event updates aggregate keys. */
 	if (CL_SessionIsWorker())
-		Key_SetModifiers(event->keysym.mod);
+		Key_SetModifiers(event->mod);
 }
 
 static void mouse_button_event(SDL_MouseButtonEvent *event)
@@ -927,9 +977,9 @@ static void mouse_button_event(SDL_MouseButtonEvent *event)
 	}
 
 	if (cl_delay_input.value > 0) {
-		IN_AddButtonToDelayBuffer(key, event->state);
+		IN_AddButtonToDelayBuffer(key, event->down);
 	} else {
-		Key_Event(key, event->state);
+		Key_Event(key, event->down);
 	}
 }
 
@@ -938,21 +988,21 @@ static void mouse_wheel_event(SDL_MouseWheelEvent *event)
     extern cvar_t cl_delay_input;
     
     if (cl_delay_input.value > 0) {
-        if (event->y > 0) {
+        if (event->integer_y > 0) {
             IN_AddWheelToDelayBuffer(1);
         }
-        else if (event->y < 0) {
+        else if (event->integer_y < 0) {
             IN_AddWheelToDelayBuffer(-1);
         }
     } else {
-        if (event->y > 0) {
+        if (event->integer_y > 0) {
             if (wheelup_deferred) {
                 Key_Event(K_MWHEELUP, false);
             }
 			Key_Event(K_MWHEELUP, true);
 			wheelup_deferred = true;
 		}
-		else if (event->y < 0) {
+		else if (event->integer_y < 0) {
 			if (wheeldown_deferred) {
 				Key_Event(K_MWHEELDOWN, false);
 			}
@@ -964,9 +1014,14 @@ static void mouse_wheel_event(SDL_MouseWheelEvent *event)
 
 static void HandleInputEvent(SDL_Event event)
 {
-	qbool track_movement_through_state = mouse_active && !SDL_GetRelativeMouseMode();
-	if (CL_SessionIsWorker() && (event.type == SDL_KEYDOWN || event.type == SDL_KEYUP))
-		Key_SetModifiers(event.key.keysym.mod);
+	qbool relative_mode = mouse_active && SDL_GetWindowRelativeMouseMode(sdl_window);
+	qbool track_movement_through_state = mouse_active && !relative_mode;
+	// Mouse motion is in window coordinates, the engine cursor is in pixels.
+	float density = SDL_GetWindowPixelDensity(sdl_window);
+	if (density <= 0)
+		density = 1;
+	if (CL_SessionIsWorker() && (event.type == SDL_EVENT_KEY_DOWN || event.type == SDL_EVENT_KEY_UP))
+		Key_SetModifiers(event.key.mod);
 	/* Both native SDL input and forwarded session input must reach the menu
 	 * before the game. The menu lets releases through to clear held keys. */
 	if (MenuUI_ProcessEvent(&event))
@@ -974,20 +1029,24 @@ static void HandleInputEvent(SDL_Event event)
 	if (CL_SessionIsWorker())
 		track_movement_through_state = false;
 	switch (event.type) {
-		case SDL_KEYDOWN:
-		case SDL_KEYUP:
+		case SDL_EVENT_KEY_DOWN:
+		case SDL_EVENT_KEY_UP:
 #ifdef __APPLE__
 			if (developer.integer == 2) {
-				Con_Printf("key%s event, scan=%d, sym=%d, mod=%d\n", event.type == SDL_KEYDOWN ? "down" : "up", event.key.keysym.scancode, event.key.keysym.sym, event.key.keysym.mod);
+				Con_Printf("key%s event, scan=%d, sym=%d, mod=%d\n", event.type == SDL_EVENT_KEY_DOWN ? "down" : "up", event.key.scancode, event.key.key, event.key.mod);
 			}
 #endif
 			keyb_event(&event.key);
 			break;
-		case SDL_TEXTINPUT:
+		case SDL_EVENT_TEXT_INPUT:
 			keyb_textinputevent(event.text.text);
 			break;
-		case SDL_MOUSEMOTION:
+		case SDL_EVENT_MOUSE_MOTION:
 			if (event.motion.which != SDL_TOUCH_MOUSEID || !in_ignore_touch_events.integer) {
+				if (relative_mode) {
+					relative_x += event.motion.xrel;
+					relative_y += event.motion.yrel;
+				}
 				if (CL_SessionIsWorker() && mouse_active) {
 					session_mouse_x += event.motion.xrel;
 					session_mouse_y += event.motion.yrel;
@@ -1000,26 +1059,26 @@ static void HandleInputEvent(SDL_Event event)
 				if (!track_movement_through_state) {
 					float factor = (IN_MouseTrackingRequired() ? cursor_sensitivity.value : 1);
 
-					cursor_x += event.motion.xrel * factor;
-					cursor_y += event.motion.yrel * factor;
+					cursor_x += event.motion.xrel * factor * density;
+					cursor_y += event.motion.yrel * factor * density;
 
 					cursor_x = bound(0, cursor_x, VID_RenderWidth2D());
 					cursor_y = bound(0, cursor_y, VID_RenderHeight2D());
 				}
 			}
 			break;
-		case SDL_MOUSEBUTTONDOWN:
-		case SDL_MOUSEBUTTONUP:
+		case SDL_EVENT_MOUSE_BUTTON_DOWN:
+		case SDL_EVENT_MOUSE_BUTTON_UP:
 #ifdef __APPLE__
 			if (developer.integer == 2) {
-				Con_Printf("mouse%s event, which=%d, button=%d\n", event.type == SDL_MOUSEBUTTONDOWN ? "down" : "up", event.button.which, event.button.button);
+				Con_Printf("mouse%s event, which=%d, button=%d\n", event.type == SDL_EVENT_MOUSE_BUTTON_DOWN ? "down" : "up", event.button.which, event.button.button);
 			}
 #endif
 			if (event.button.which != SDL_TOUCH_MOUSEID || !in_ignore_touch_events.integer) {
 				mouse_button_event(&event.button);
 			}
 			break;
-		case SDL_MOUSEWHEEL:
+		case SDL_EVENT_MOUSE_WHEEL:
 			if (event.wheel.which != SDL_TOUCH_MOUSEID || !in_ignore_touch_events.integer) {
 				mouse_wheel_event(&event.wheel);
 			}
@@ -1064,16 +1123,16 @@ void VID_SessionInputEvent(const SDL_Event *event)
 	 * window ID, not the coordinator's shared-window ID. */
 	window_id = SDL_GetWindowID(sdl_window);
 	switch (local_event.type) {
-	case SDL_KEYDOWN: case SDL_KEYUP: local_event.key.windowID = window_id; break;
-	case SDL_TEXTINPUT: local_event.text.windowID = window_id; break;
-	case SDL_TEXTEDITING: local_event.edit.windowID = window_id; break;
-	case SDL_WINDOWEVENT:
+	case SDL_EVENT_KEY_DOWN: case SDL_EVENT_KEY_UP: local_event.key.windowID = window_id; break;
+	case SDL_EVENT_TEXT_INPUT: local_event.text.windowID = window_id; break;
+	case SDL_EVENT_TEXT_EDITING: local_event.edit.windowID = window_id; break;
+	case SDL_EVENT_WINDOW_MOUSE_ENTER: case SDL_EVENT_WINDOW_MOUSE_LEAVE:
 		local_event.window.windowID = window_id;
 		MenuUI_ProcessEvent(&local_event);
 		return;
-	case SDL_MOUSEMOTION: local_event.motion.windowID = window_id; break;
-	case SDL_MOUSEBUTTONDOWN: case SDL_MOUSEBUTTONUP: local_event.button.windowID = window_id; break;
-	case SDL_MOUSEWHEEL: local_event.wheel.windowID = window_id; break;
+	case SDL_EVENT_MOUSE_MOTION: local_event.motion.windowID = window_id; break;
+	case SDL_EVENT_MOUSE_BUTTON_DOWN: case SDL_EVENT_MOUSE_BUTTON_UP: local_event.button.windowID = window_id; break;
+	case SDL_EVENT_MOUSE_WHEEL: local_event.wheel.windowID = window_id; break;
 	}
 	HandleInputEvent(local_event);
 }
@@ -1111,14 +1170,9 @@ static void VID_ApplySessionInputSettings(void)
 	if (coordinator_input_applied && !memcmp(&effective, &coordinator_applied_input, sizeof(effective)) &&
 		!(visible && (coordinator_cursor_restore_pending || coordinator_cursor_sync_pending)))
 		return;
-#if SDL_VERSION_ATLEAST(2, 0, 16)
-	SDL_SetWindowMouseGrab(sdl_window, effective.grab ? SDL_TRUE : SDL_FALSE);
-	SDL_SetWindowKeyboardGrab(sdl_window, effective.keyboard_grab ? SDL_TRUE : SDL_FALSE);
-#else
-	SDL_SetHint(SDL_HINT_GRAB_KEYBOARD, effective.keyboard_grab ? "1" : "0");
-	SDL_SetWindowGrab(sdl_window, effective.grab ? SDL_TRUE : SDL_FALSE);
-#endif
-	SDL_SetRelativeMouseMode(effective.raw ? SDL_TRUE : SDL_FALSE);
+	SDL_SetWindowMouseGrab(sdl_window, effective.grab);
+	SDL_SetWindowKeyboardGrab(sdl_window, effective.keyboard_grab);
+	SDL_SetWindowRelativeMouseMode(sdl_window, effective.raw);
 	SDL_GetRelativeMouseState(NULL, NULL);
 	if (effective.grab && !effective.raw &&
 		(!coordinator_input_applied || !coordinator_applied_input.grab || coordinator_applied_input.raw)) {
@@ -1126,19 +1180,22 @@ static void VID_ApplySessionInputSettings(void)
 		SDL_GetWindowSize(sdl_window, &width, &height);
 		SDL_WarpMouseInWindow(sdl_window, width / 2, height / 2);
 	}
-	SDL_CaptureMouse(effective.capture_mouse ? SDL_TRUE : SDL_FALSE);
-	int cursor = bound(0, effective.cursor_shape, SDL_NUM_SYSTEM_CURSORS - 1);
+	SDL_CaptureMouse(effective.capture_mouse);
+	int cursor = bound(0, effective.cursor_shape, SDL_SYSTEM_CURSOR_COUNT - 1);
 	if (!coordinator_cursors[cursor])
 		coordinator_cursors[cursor] = SDL_CreateSystemCursor((SDL_SystemCursor)cursor);
 	SDL_SetCursor(coordinator_cursors[cursor]);
-	SDL_ShowCursor(effective.show_cursor ? SDL_ENABLE : SDL_DISABLE);
+	if (effective.show_cursor)
+		SDL_ShowCursor();
+	else
+		SDL_HideCursor();
 	if (effective.text_input) {
 		SDL_Rect rect = { effective.ime_x, effective.ime_y, effective.ime_w, effective.ime_h };
-		SDL_StartTextInput();
-		SDL_SetTextInputRect(&rect);
+		SDL_StartTextInput(sdl_window);
+		SDL_SetTextInputArea(sdl_window, &rect, 0);
 	}
 	else
-		SDL_StopTextInput();
+		SDL_StopTextInput(sdl_window);
 	if (visible && (coordinator_cursor_restore_pending || coordinator_cursor_sync_pending)) {
 		SDL_Event motion;
 		int width, height;
@@ -1150,13 +1207,13 @@ static void VID_ApplySessionInputSettings(void)
 			coordinator_cursor_y = bound(0, coordinator_cursor_y, height - 1);
 			if (coordinator_cursor_restore_pending) {
 				/* Discard queued recenter/relative motion from mouse look. */
-				SDL_FlushEvent(SDL_MOUSEMOTION);
+				SDL_FlushEvent(SDL_EVENT_MOUSE_MOTION);
 				SDL_WarpMouseInWindow(sdl_window, coordinator_cursor_x, coordinator_cursor_y);
 			}
 			/* A newly selected menu needs a position even if the mouse hasn't
 			 * moved. Do not depend on SDL producing an event for a no-op warp. */
 			memset(&motion, 0, sizeof(motion));
-			motion.type = SDL_MOUSEMOTION;
+			motion.type = SDL_EVENT_MOUSE_MOTION;
 			motion.motion.windowID = SDL_GetWindowID(sdl_window);
 			motion.motion.x = coordinator_cursor_x;
 			motion.motion.y = coordinator_cursor_y;
@@ -1188,11 +1245,14 @@ void VID_SessionInputSettings(const session_input_settings_t *settings)
 static void HandleEvents(void)
 {
 	SDL_Event event;
-	qbool track_movement_through_state = (mouse_active && !SDL_GetRelativeMouseMode());
+	qbool track_movement_through_state = mouse_active && !SDL_GetWindowRelativeMouseMode(sdl_window);
+	float density = SDL_GetWindowPixelDensity(sdl_window);
+	if (density <= 0)
+		density = 1;
 
 	while (SDL_PollEvent(&event)) {
 		/* Discard events for windows retired by a video restart. */
-		if (event.type == SDL_WINDOWEVENT &&
+		if ((event.type >= SDL_EVENT_WINDOW_FIRST && event.type <= SDL_EVENT_WINDOW_LAST) &&
 			event.window.windowID != SDL_GetWindowID(sdl_window))
 			continue;
 		if (CL_SessionIsCoordinator()) {
@@ -1200,20 +1260,20 @@ static void HandleEvents(void)
 			 * it. Ignore capture, inactive handoffs and synthetic touch input. */
 			if (coordinator_input_valid && coordinator_applied_input.show_cursor && !coordinator_applied_input.grab &&
 				!coordinator_cursor_restore_pending && CL_SessionWindowIsFocused() && !CL_SessionWindowIsMinimized() &&
-				(event.type == SDL_MOUSEMOTION || event.type == SDL_MOUSEBUTTONDOWN || event.type == SDL_MOUSEBUTTONUP)) {
-				Uint32 which = event.type == SDL_MOUSEMOTION ? event.motion.which : event.button.which;
+				(event.type == SDL_EVENT_MOUSE_MOTION || event.type == SDL_EVENT_MOUSE_BUTTON_DOWN || event.type == SDL_EVENT_MOUSE_BUTTON_UP)) {
+				Uint32 which = event.type == SDL_EVENT_MOUSE_MOTION ? event.motion.which : event.button.which;
 				if (which != SDL_TOUCH_MOUSEID) {
-					coordinator_cursor_x = event.type == SDL_MOUSEMOTION ? event.motion.x : event.button.x;
-					coordinator_cursor_y = event.type == SDL_MOUSEMOTION ? event.motion.y : event.button.y;
+					coordinator_cursor_x = event.type == SDL_EVENT_MOUSE_MOTION ? event.motion.x : event.button.x;
+					coordinator_cursor_y = event.type == SDL_EVENT_MOUSE_MOTION ? event.motion.y : event.button.y;
 					coordinator_cursor_valid = true;
 				}
 			}
 			/* Defer fullscreen transitions out of native keyboard/focus callbacks.
 			 * Handle Alt+Tab before forwarding to a worker or menu, using the
 			 * owner's grab and focus state. */
-			if (session_alt_tab_initialized && event.type == SDL_KEYDOWN && !event.key.repeat &&
+			if (session_alt_tab_initialized && event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat &&
 				event.key.windowID == SDL_GetWindowID(sdl_window) &&
-				event.key.keysym.sym == SDLK_TAB && (event.key.keysym.mod & KMOD_ALT) &&
+				event.key.key == SDLK_TAB && (event.key.mod & SDL_KMOD_ALT) &&
 				session_alt_tab_enabled && coordinator_applied_input.keyboard_grab &&
 				(SDL_GetWindowFlags(sdl_window) & SDL_WINDOW_INPUT_FOCUS) &&
 				!(SDL_GetWindowFlags(sdl_window) & SDL_WINDOW_MINIMIZED)) {
@@ -1224,43 +1284,52 @@ static void HandleEvents(void)
 				continue;
 			}
 			/* Non-raw capture is sampled and recentered once per pump below. */
-			if (event.type == SDL_MOUSEMOTION && coordinator_applied_input.grab && !coordinator_applied_input.raw)
+			if (event.type == SDL_EVENT_MOUSE_MOTION && coordinator_applied_input.grab && !coordinator_applied_input.raw)
 				continue;
 			if (CL_SessionsForwardInput(&event))
 				continue;
 		}
 		if (CL_SessionIsWorker()) {
-			if (event.type == SDL_DROPFILE)
-				SDL_free(event.drop.file);
-			if (event.type != SDL_WINDOWEVENT || (event.window.event != SDL_WINDOWEVENT_RESIZED &&
-				event.window.event != SDL_WINDOWEVENT_SIZE_CHANGED))
+			if ((event.type < SDL_EVENT_WINDOW_FIRST || event.type > SDL_EVENT_WINDOW_LAST) || (event.type != SDL_EVENT_WINDOW_RESIZED &&
+				event.type != SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED))
 				continue;
 		}
-		if (!CL_SessionIsActive() && event.type != SDL_WINDOWEVENT && event.type != SDL_QUIT &&
-			!(CL_SessionIsCoordinator() && event.type == SDL_DROPFILE)) {
-			if (event.type == SDL_DROPFILE)
-				SDL_free(event.drop.file);
+		if (!CL_SessionIsActive() && (event.type < SDL_EVENT_WINDOW_FIRST || event.type > SDL_EVENT_WINDOW_LAST) && event.type != SDL_EVENT_QUIT &&
+			!(CL_SessionIsCoordinator() && event.type == SDL_EVENT_DROP_FILE)) {
 			continue;
 		}
 		switch (event.type) {
-		case SDL_QUIT:
+		case SDL_EVENT_QUIT:
 			if (!CL_SessionRequestQuit(true))
 				Host_Quit();
 			break;
-		case SDL_WINDOWEVENT:
-			window_event(&event.window);
+		case SDL_EVENT_WINDOW_MINIMIZED:
+		case SDL_EVENT_WINDOW_FOCUS_LOST:
+		case SDL_EVENT_WINDOW_FOCUS_GAINED:
+		case SDL_EVENT_WINDOW_RESTORED:
+		case SDL_EVENT_WINDOW_MOVED:
+		case SDL_EVENT_WINDOW_RESIZED:
+		case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
+		case SDL_EVENT_WINDOW_MOUSE_ENTER:
+		case SDL_EVENT_WINDOW_MOUSE_LEAVE:
+			window_event(&event);
 			break;
-		case SDL_KEYDOWN: case SDL_KEYUP: case SDL_TEXTINPUT: case SDL_TEXTEDITING:
-		case SDL_MOUSEMOTION: case SDL_MOUSEBUTTONDOWN: case SDL_MOUSEBUTTONUP: case SDL_MOUSEWHEEL:
+		case SDL_EVENT_KEY_DOWN: case SDL_EVENT_KEY_UP: case SDL_EVENT_TEXT_INPUT: case SDL_EVENT_TEXT_EDITING:
+		case SDL_EVENT_MOUSE_MOTION: case SDL_EVENT_MOUSE_BUTTON_DOWN: case SDL_EVENT_MOUSE_BUTTON_UP: case SDL_EVENT_MOUSE_WHEEL:
 			HandleInputEvent(event);
 			break;
-		case SDL_DROPFILE: {
-			CL_SessionDropFile(event.drop.file);
-			SDL_free(event.drop.file);
+		case SDL_EVENT_DROP_FILE: {
+			CL_SessionDropFile(event.drop.data);
 			break;
 		}
 		}
 	}
+
+#ifdef __linux__
+	if (unblock_keyboard_input) {
+		block_keyboard_input = unblock_keyboard_input = false;
+	}
+#endif
 
 	if (CL_SessionIsWorker())
 		return;
@@ -1274,15 +1343,15 @@ static void HandleEvents(void)
 #endif
 	if (track_movement_through_state) {
 		float factor = (IN_MouseTrackingRequired() ? cursor_sensitivity.value : 1);
-		int pos_x, pos_y;
+		float pos_x, pos_y;
 
 		SDL_GetMouseState(&pos_x, &pos_y);
 
 		mx = pos_x - old_x;
 		my = pos_y - old_y;
 
-		cursor_x = min(max(0, cursor_x + (pos_x - glConfig.vidWidth / 2) * factor), VID_RenderWidth2D());
-		cursor_y = min(max(0, cursor_y + (pos_y - glConfig.vidHeight / 2) * factor), VID_RenderHeight2D());
+		cursor_x = min(max(0, cursor_x + mx * factor * density), VID_RenderWidth2D());
+		cursor_y = min(max(0, cursor_y + my * factor * density), VID_RenderHeight2D());
 
 		IN_SnapMouseBackToCentre();
 	}
@@ -1321,16 +1390,16 @@ void VID_Shutdown(qbool restart)
 
 	IN_DeactivateMouse();
 
-#if defined(__linux__) && defined(SDL_VIDEO_DRIVER_X11)
+#if defined(__linux__) && defined(EZ_SDL_X11_SESSIONS)
 	session_swap_control_checked = false;
 	session_swap_msc = NULL;
 #endif
 
-	if (!CL_SessionIsWorker())
-		SDL_StopTextInput();
-	for (i = 0; i < SDL_NUM_SYSTEM_CURSORS; ++i) {
+	if (sdl_window && !CL_SessionIsWorker())
+		SDL_StopTextInput(sdl_window);
+	for (i = 0; i < SDL_SYSTEM_CURSOR_COUNT; ++i) {
 		if (coordinator_cursors[i])
-			SDL_FreeCursor(coordinator_cursors[i]);
+			SDL_DestroyCursor(coordinator_cursors[i]);
 		coordinator_cursors[i] = NULL;
 	}
 
@@ -1339,7 +1408,7 @@ void VID_Shutdown(qbool restart)
 		R_Shutdown(restart ? r_shutdown_restart : r_shutdown_full);
 
 	if (sdl_context) {
-		SDL_GL_DeleteContext(sdl_context);
+		SDL_GL_DestroyContext(sdl_context);
 		sdl_context = NULL;
 	}
 
@@ -1348,8 +1417,6 @@ void VID_Shutdown(qbool restart)
 		VID_DestroySDLWindow(sdl_window);
 		sdl_window = NULL;
 	}
-
-	SDL_GL_ResetAttributes();
 
 	if (SDL_WasInit(SDL_INIT_VIDEO) != 0) {
 		SDL_QuitSubSystem(SDL_INIT_VIDEO);
@@ -1366,19 +1433,26 @@ void VID_Shutdown(qbool restart)
 	}
 }
 
-static int VID_SDL_InitSubSystem(void)
+static void VID_SDL_SetHints(void)
 {
+	// Render 1:1 to physical pixels under fractional Wayland scaling instead of being scaled by the compositor
+	SDL_SetHint(SDL_HINT_VIDEO_WAYLAND_SCALE_TO_DISPLAY, "1");
+#ifdef _WIN32
+	// The console and menu consume committed text; the native IME must show
+	// composition and candidates, as SDL_HINT_IME_SHOW_UI did with SDL2.
+	SDL_SetHint(SDL_HINT_IME_IMPLEMENTED_UI, "");
+#endif
+}
+
+void VID_SDL_InitSubSystem(void)
+{
+	VID_SDL_SetHints();
+
 	if (SDL_WasInit(SDL_INIT_VIDEO) == 0) {
-		if (SDL_InitSubSystem(SDL_INIT_VIDEO) < 0) {
+		if (!SDL_InitSubSystem(SDL_INIT_VIDEO)) {
 			Sys_Error("Couldn't initialize SDL video: %s\n", SDL_GetError());
-			return -1;
 		}
 	}
-
-	if (!CL_SessionIsWorker())
-		SDL_StartTextInput();
-
-	return 0;
 }
 
 // This is called during video initialisation & vid_restart, but not vid_reload
@@ -1447,46 +1521,97 @@ void VID_RegisterCvars(void)
 int VID_DisplayNumber(qbool fullscreen)
 {
 	int displayNumber = (fullscreen ? vid_displayNumber.value : vid_win_displayNumber.value);
-	int displays = SDL_GetNumVideoDisplays();
+	int count = 0;
+	SDL_DisplayID *displays = SDL_GetDisplays(&count);
+	SDL_free(displays);
 
-	return max(0, min(displays - 1, displayNumber));
+	return max(0, min(count - 1, displayNumber));
+}
+
+// Display modes that would be listed the same can't be told apart by the cvars, the first one is kept
+static void VID_AddMode(const SDL_DisplayMode *display_mode, qbool high_density)
+{
+	vid_mode_t mode;
+	int i;
+
+	mode.display_mode = *display_mode;
+	mode.width = high_density ? VID_DisplayModePixelWidth(display_mode) : display_mode->w;
+	mode.height = high_density ? VID_DisplayModePixelHeight(display_mode) : display_mode->h;
+	mode.refresh_rate = VID_DisplayModeRefreshRate(display_mode);
+	mode.high_density = high_density;
+
+	for (i = 0; i < modelist_count; i++) {
+		if (modelist[i].width == mode.width && modelist[i].height == mode.height && modelist[i].refresh_rate == mode.refresh_rate) {
+			return;
+		}
+	}
+
+	modelist[modelist_count++] = mode;
+}
+
+static int VID_CompareModes(const void *a, const void *b)
+{
+	const vid_mode_t *mode1 = (const vid_mode_t *)a;
+	const vid_mode_t *mode2 = (const vid_mode_t *)b;
+
+	if (mode1->width != mode2->width) {
+		return mode2->width - mode1->width;
+	}
+	if (mode1->height != mode2->height) {
+		return mode2->height - mode1->height;
+	}
+	return mode2->refresh_rate - mode1->refresh_rate;
 }
 
 static void VID_SetupModeList(void)
 {
 	int i;
+	int count = 0;
+	SDL_DisplayID display_id = VID_GetDisplayID(VID_DisplayNumber(r_fullscreen.integer == 1));
+	SDL_DisplayMode **modes = SDL_GetFullscreenDisplayModes(display_id, &count);
 
-	modelist_count = SDL_GetNumDisplayModes(VID_DisplayNumber(r_fullscreen.integer == 1));
+	Q_free(modelist);
+	modelist_count = 0;
 
-	if (modelist_count <= 0) {
+	if (!modes || count <= 0) {
 		Com_Printf("error getting display modes: %s\n", SDL_GetError());
-		modelist_count = 0;
+		SDL_free(modes);
+		return;
 	}
 
-	modelist = Q_calloc(modelist_count, sizeof(*modelist));
+	modelist = Q_calloc(2 * count, sizeof(*modelist));
 
-	for (i = 0; i < modelist_count; i++) {
-		SDL_GetDisplayMode(0, i, &modelist[i]);
+	for (i = 0; i < count; i++) {
+		VID_AddMode(modes[i], true);
 	}
+	// A high density mode can also be rendered at its size in window coordinates
+	for (i = 0; i < count; i++) {
+		if (modes[i]->pixel_density > 1.0f) {
+			VID_AddMode(modes[i], false);
+		}
+	}
+	SDL_free(modes);
+
+	qsort(modelist, modelist_count, sizeof(*modelist), VID_CompareModes);
 }
 
 static void VID_SetupResolution(void)
 {
-	SDL_DisplayMode display_mode;
 	int display_nbr;
 
 	if (r_fullscreen.integer) {
 		display_nbr = VID_DisplayNumber(true);
 		if (vid_usedesktopres.integer == 1) {
-			if (SDL_GetDesktopDisplayMode(display_nbr, &display_mode) == 0) {
-				glConfig.vidWidth = last_working_width = display_mode.w;
-				glConfig.vidHeight = last_working_height = display_mode.h;
-				glConfig.displayFrequency = last_working_hz = display_mode.refresh_rate;
+			const SDL_DisplayMode *display_mode = SDL_GetDesktopDisplayMode(VID_GetDisplayID(display_nbr));
+			if (display_mode) {
+				glConfig.vidWidth = last_working_width = VID_DisplayModePixelWidth(display_mode);
+				glConfig.vidHeight = last_working_height = VID_DisplayModePixelHeight(display_mode);
+				glConfig.displayFrequency = last_working_hz = VID_DisplayModeRefreshRate(display_mode);
 				last_working_display = display_nbr;
 				last_working_values = true;
-				Cvar_AutoSetInt(&vid_width, display_mode.w);
-				Cvar_AutoSetInt(&vid_height, display_mode.h);
-				Cvar_AutoSetInt(&r_displayRefresh, display_mode.refresh_rate);
+				Cvar_AutoSetInt(&vid_width, glConfig.vidWidth);
+				Cvar_AutoSetInt(&vid_height, glConfig.vidHeight);
+				Cvar_AutoSetInt(&r_displayRefresh, VID_DisplayModeRefreshRate(display_mode));
 				return;
 			} else {
 				Com_Printf("warning: failed to get desktop resolution\n");
@@ -1533,9 +1658,9 @@ int VID_GetCurrentModeIndex(void)
 	int best_idx = -1;
 
 	for (i = 0; i < modelist_count; i++) {
-		if (modelist[i].w == vid_width.integer && modelist[i].h == vid_height.integer) {
+		if (modelist[i].width == vid_width.integer && modelist[i].height == vid_height.integer) {
 			if (modelist[i].refresh_rate == r_displayRefresh.integer) {
-				Com_DPrintf("MATCHED: %dx%d hz:%d\n", modelist[i].w, modelist[i].h, modelist[i].refresh_rate);
+				Com_DPrintf("MATCHED: %dx%d hz:%d\n", vid_width.integer, vid_height.integer, modelist[i].refresh_rate);
 				return i;
 			}
 
@@ -1556,17 +1681,19 @@ int VID_GetCurrentModeIndex(void)
 
 int VID_GetCurrentRefreshRate(void)
 {
-	SDL_DisplayMode mode;
-	int display = sdl_window ? SDL_GetWindowDisplayIndex(sdl_window) : -1;
+	const SDL_DisplayMode *mode;
+	SDL_DisplayID display = sdl_window ? SDL_GetDisplayForWindow(sdl_window) : 0;
 
-	if (display < 0) {
-		display = VID_DisplayNumber(r_fullscreen.integer != 0);
+	if (!display) {
+		display = VID_GetDisplayID(VID_DisplayNumber(r_fullscreen.integer != 0));
 	}
-	if (SDL_GetCurrentDisplayMode(display, &mode) == 0 && mode.refresh_rate > 0) {
-		return mode.refresh_rate;
+	mode = SDL_GetCurrentDisplayMode(display);
+	if (mode && mode->refresh_rate > 0) {
+		return VID_DisplayModeRefreshRate(mode);
 	}
-	if (SDL_GetDesktopDisplayMode(display, &mode) == 0 && mode.refresh_rate > 0) {
-		return mode.refresh_rate;
+	mode = SDL_GetDesktopDisplayMode(display);
+	if (mode && mode->refresh_rate > 0) {
+		return VID_DisplayModeRefreshRate(mode);
 	}
 	if (glConfig.displayFrequency > 0) {
 		return glConfig.displayFrequency;
@@ -1578,18 +1705,46 @@ int VID_GetModeIndexCount(void) {
 	return modelist_count;
 }
 
-const SDL_DisplayMode *VID_GetDisplayMode(int index)
+qbool VID_GetModeInfo(int index, int *width, int *height, int *refresh_rate)
 {
 	if (index < 0 || index >= modelist_count) {
-		return NULL;
+		return false;
 	}
 
-	return &modelist[index];
+	*width = modelist[index].width;
+	*height = modelist[index].height;
+	*refresh_rate = modelist[index].refresh_rate;
+
+	return true;
+}
+
+// SDL3 reports the refresh rate as a float, SDL2 rounded it
+int VID_DisplayModeRefreshRate(const SDL_DisplayMode *mode)
+{
+	return (int)SDL_lroundf(mode->refresh_rate);
+}
+
+// Display modes are sized in window coordinates, ezQuake's resolutions are in pixels
+int VID_DisplayModePixelWidth(const SDL_DisplayMode *mode)
+{
+	return (int)SDL_lroundf(mode->w * mode->pixel_density);
+}
+
+int VID_DisplayModePixelHeight(const SDL_DisplayMode *mode)
+{
+	return (int)SDL_lroundf(mode->h * mode->pixel_density);
+}
+
+// Pixels per window coordinate on a display, 2 on macOS Retina displays
+static float VID_DisplayPixelDensity(int displayNumber)
+{
+	const SDL_DisplayMode *mode = SDL_GetDesktopDisplayMode(VID_GetDisplayID(displayNumber));
+
+	return (mode && mode->pixel_density > 0 ? mode->pixel_density : 1.0f);
 }
 
 static void VID_SDL_GL_SetupWindowAttributes(int options)
 {
-	SDL_GL_ResetAttributes();
 	SDL_GL_SetAttribute(SDL_GL_MULTISAMPLEBUFFERS, options & VID_MULTISAMPLED ? 1 : 0);
 	SDL_GL_SetAttribute(SDL_GL_MULTISAMPLESAMPLES, options & VID_MULTISAMPLED ? bound(2, gl_multisamples.integer, 16) : 0);
 	SDL_GL_SetAttribute(SDL_GL_ACCELERATED_VISUAL, options & VID_ACCELERATED ? 1 : 0);
@@ -1643,14 +1798,14 @@ static int VID_SetWindowIcon(SDL_Window *sdl_window)
 	// it actually is higher resolution than the one here.
 	return 0;
 #else
-	SDL_Surface *icon_surface;
-        icon_surface = SDL_CreateRGBSurfaceFrom((void *)ezquake_icon.pixel_data, ezquake_icon.width, ezquake_icon.height, ezquake_icon.bytes_per_pixel * 8,
-                ezquake_icon.width * ezquake_icon.bytes_per_pixel,
-                0x000000FF,0x0000FF00,0x00FF0000,0xFF000000);
+	SDL_Surface *icon_surface = SDL_CreateSurfaceFrom(
+		ezquake_icon.width, ezquake_icon.height, SDL_PIXELFORMAT_RGBA32,
+		(void *)ezquake_icon.pixel_data,
+		ezquake_icon.width * ezquake_icon.bytes_per_pixel);
 
 	if (icon_surface) {
 		SDL_SetWindowIcon(sdl_window, icon_surface);
-		SDL_FreeSurface(icon_surface);
+		SDL_DestroySurface(icon_surface);
 		return 0;
 	}
 
@@ -1658,7 +1813,24 @@ static int VID_SetWindowIcon(SDL_Window *sdl_window)
 #endif
 }
 
-static SDL_Window *VID_SDL_CreateWindow(int flags)
+static SDL_Window *VID_SDL_CreateWindowAt(int x, int y, int width, int height, SDL_WindowFlags flags)
+{
+	SDL_PropertiesID props = SDL_CreateProperties();
+	SDL_Window *window;
+
+	SDL_SetStringProperty(props, SDL_PROP_WINDOW_CREATE_TITLE_STRING, WINDOW_CLASS_NAME);
+	SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_X_NUMBER, x);
+	SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_Y_NUMBER, y);
+	SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_WIDTH_NUMBER, width);
+	SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_HEIGHT_NUMBER, height);
+	SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_FLAGS_NUMBER, flags);
+	window = SDL_CreateWindowWithProperties(props);
+	SDL_DestroyProperties(props);
+
+	return window;
+}
+
+static SDL_Window *VID_SDL_CreateWindow(SDL_WindowFlags flags)
 {
 	if (CL_SessionIsWorker())
 		return CL_SessionCreateWindow();
@@ -1667,19 +1839,23 @@ static SDL_Window *VID_SDL_CreateWindow(int flags)
 		int xpos = vid_xpos.integer;
 		int ypos = vid_ypos.integer;
 
-		VID_AbsolutePositionFromRelative(&xpos, &ypos, &displayNumber);
+		float density;
 
-		return SDL_CreateWindow(WINDOW_CLASS_NAME, xpos, ypos, glConfig.vidWidth, glConfig.vidHeight, flags);
+		VID_AbsolutePositionFromRelative(&xpos, &ypos, &displayNumber);
+		density = VID_DisplayPixelDensity(displayNumber);
+
+		return VID_SDL_CreateWindowAt(xpos, ypos, (int)(glConfig.vidWidth / density + 0.5f), (int)(glConfig.vidHeight / density + 0.5f), flags);
 	}
 	else {
-		int windowWidth = glConfig.vidWidth;
-		int windowHeight = glConfig.vidHeight;
+		float density = VID_DisplayPixelDensity(VID_DisplayNumber(true));
+		int windowWidth = (int)(glConfig.vidWidth / density + 0.5f);
+		int windowHeight = (int)(glConfig.vidHeight / density + 0.5f);
 		int windowX = SDL_WINDOWPOS_CENTERED;
 		int windowY = SDL_WINDOWPOS_CENTERED;
 		int displayNumber = VID_DisplayNumber(true);
 		SDL_Rect bounds;
 
-		if (SDL_GetDisplayBounds(displayNumber, &bounds) == 0) {
+		if (SDL_GetDisplayBounds(VID_GetDisplayID(displayNumber), &bounds)) {
 			windowX = bounds.x;
 			windowY = bounds.y;
 			windowWidth = bounds.w;
@@ -1689,7 +1865,7 @@ static SDL_Window *VID_SDL_CreateWindow(int flags)
 			Com_Printf("Couldn't determine bounds of display #%d, defaulting to main display\n", displayNumber);
 		}
 
-		return SDL_CreateWindow(WINDOW_CLASS_NAME, windowX, windowY, windowWidth, windowHeight, flags);
+		return VID_SDL_CreateWindowAt(windowX, windowY, windowWidth, windowHeight, flags);
 	}
 }
 
@@ -1721,29 +1897,42 @@ static void VID_SetWindowResolution(void)
 			VID_SetupResolution();
 		}
 		else {
-			if (SDL_SetWindowDisplayMode(sdl_window, &modelist[index]) != 0) {
+			if (!SDL_SetWindowFullscreenMode(sdl_window, &modelist[index].display_mode)) {
 				Com_Printf("sdl error: %s\n", SDL_GetError());
 			}
 			else {
-				last_working_width = (&modelist[index])->w;
-				last_working_height = (&modelist[index])->h;
-				last_working_hz = (&modelist[index])->refresh_rate;
+				last_working_width = modelist[index].width;
+				last_working_height = modelist[index].height;
+				last_working_hz = modelist[index].refresh_rate;
 				last_working_display = vid_displayNumber.integer;
 				last_working_values = true;
 			}
 		}
 
-		if (SDL_SetWindowFullscreen(sdl_window, SDL_WINDOW_FULLSCREEN) < 0) {
+		if (!SDL_SetWindowFullscreen(sdl_window, true)) {
 			Com_Printf("Failed to change to fullscreen mode\n");
 		}
 	}
 
-	SDL_SetWindowMinimumSize(sdl_window, 320, 240);
+	if (!r_fullscreen.integer) {
+		SDL_SetWindowMinimumSize(sdl_window, 320, 240);
+	}
+}
+
+static qbool VID_ModeIsHighDensity(void)
+{
+	if (r_fullscreen.integer > 0 && vid_usedesktopres.integer != 1) {
+		int index = VID_GetCurrentModeIndex();
+
+		return (index < 0 || modelist[index].high_density);
+	}
+
+	return true;
 }
 
 static void VID_SDL_Init(void)
 {
-	int flags;
+	SDL_WindowFlags flags;
 	
 	if (glConfig.initialized == true) {
 		return;
@@ -1751,15 +1940,14 @@ static void VID_SDL_Init(void)
 
 	VID_SDL_InitSubSystem();
 
-	flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_OPENGL | SDL_WINDOW_INPUT_FOCUS | SDL_WINDOW_SHOWN;
-	// MEAG: deliberately not specifying SDL_WINDOW_ALLOW_HIGHDPI as in our current workflow, it
-	//          breaks retina devices (we ask for display resolution and get told lower value)
-	//       Understand this is meant to be helped by NSHighResolutionCapable in Info.plist, but
-	//          BLooD_DoG tried that and it didn't help.  No OSX device to test on, so removed
-	//          for the moment.
-	//       Flag has no effect on Windows (see SetProcessDpiAwarenessFunc in sys_win.c)
+	// Render at the full pixel resolution of high density displays such as Retina, so frames are
+	// shown 1:1. ezQuake's resolutions are in pixels while SDL's window sizes, positions and display
+	// modes are in window coordinates, which are only pixels elsewhere (Windows is per-monitor DPI
+	// aware, Wayland scales to the display).
+	flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_OPENGL | SDL_WINDOW_HIGH_PIXEL_DENSITY;
 	if (r_fullscreen.integer > 0) {
-		flags |= (vid_usedesktopres.integer == 1 ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
+		// Desktop fullscreen right away, exclusive modes are applied by VID_SetWindowResolution
+		flags |= (vid_usedesktopres.integer == 1 ? SDL_WINDOW_FULLSCREEN : 0);
 	}
 	else {
 		flags |= (vid_win_borderless.integer > 0 ? SDL_WINDOW_BORDERLESS : 0);
@@ -1771,20 +1959,16 @@ static void VID_SDL_Init(void)
 #ifdef __APPLE__
 	SDL_SetHint(SDL_HINT_VIDEO_MAC_FULLSCREEN_SPACES, "0");
 #endif
-	SDL_SetHint(SDL_HINT_GRAB_KEYBOARD, CL_SessionIsWorker() || vid_grab_keyboard.integer == 0 ? "0" : "1");
 	if (CL_SessionIsWorker()) {
 		SDL_SetHintWithPriority(SDL_HINT_MOUSE_AUTO_CAPTURE, "0", SDL_HINT_OVERRIDE);
-		SDL_StopTextInput();
 	}
-	else
-		SDL_SetHint(SDL_HINT_IME_SHOW_UI, "1");
 	if (CL_SessionIsCoordinator() && !strcmp(SDL_GetCurrentVideoDriver(), "windows")) {
 #ifdef _WIN32
-		const char *minimize_hint = SDL_getenv(SDL_HINT_VIDEO_MINIMIZE_ON_FOCUS_LOSS);
+		const char *minimize_hint = SDL_getenv_unsafe(SDL_HINT_VIDEO_MINIMIZE_ON_FOCUS_LOSS);
 		/* Re-read policy on vid_restart before disabling SDL's synchronous path. */
 		SDL_SetHintWithPriority(SDL_HINT_VIDEO_MINIMIZE_ON_FOCUS_LOSS,
 			minimize_hint ? minimize_hint : (vid_minimize_on_focus_loss.integer ? "1" : "0"), SDL_HINT_OVERRIDE);
-		session_minimize_on_focus_loss = SDL_GetHintBoolean(SDL_HINT_VIDEO_MINIMIZE_ON_FOCUS_LOSS, SDL_TRUE);
+		session_minimize_on_focus_loss = SDL_GetHintBoolean(SDL_HINT_VIDEO_MINIMIZE_ON_FOCUS_LOSS, true);
 		if (minimize_hint && (!*minimize_hint || !SDL_strcasecmp(minimize_hint, "auto")))
 			session_minimize_on_focus_loss = 2;
 		/* SDL otherwise minimizes synchronously inside the native focus callback. */
@@ -1793,16 +1977,13 @@ static void VID_SDL_Init(void)
 		/* Preserve the user's policy across vid_restart; defer minimizing out
 		 * of SDL's low-level Windows keyboard hook. */
 		if (!session_alt_tab_initialized) {
-			session_alt_tab_enabled = SDL_GetHintBoolean("SDL_ALLOW_ALT_TAB_WHILE_GRABBED", SDL_TRUE) == SDL_TRUE;
+			session_alt_tab_enabled = SDL_GetHintBoolean("SDL_ALLOW_ALT_TAB_WHILE_GRABBED", true) == true;
 			session_alt_tab_initialized = true;
 		}
 		SDL_SetHintWithPriority("SDL_ALLOW_ALT_TAB_WHILE_GRABBED", "0", SDL_HINT_OVERRIDE);
 	}
-	SDL_SetHintWithPriority(SDL_HINT_MOUSE_RELATIVE_MODE_WARP, "0", SDL_HINT_OVERRIDE);
 #ifdef __APPLE__
-#ifdef SDL_HINT_TOUCH_MOUSE_EVENTS
 	SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
-#endif
 #endif
 
 	{
@@ -1847,9 +2028,14 @@ static void VID_SDL_Init(void)
 				VID_SDL_GL_SetupWindowAttributes(vid_options[i]);
 				VID_SetupModeList();
 				VID_SetupResolution();
-				sdl_window = VID_SDL_CreateWindow(flags);
+				sdl_window = VID_SDL_CreateWindow(VID_ModeIsHighDensity() ? flags : (flags & ~SDL_WINDOW_HIGH_PIXEL_DENSITY));
 
 				if (sdl_window) {
+					if (!r_fullscreen.integer) {
+						// The window was sized in window coordinates, take the pixels it got
+						SDL_GetWindowSizeInPixels(sdl_window, &glConfig.vidWidth, &glConfig.vidHeight);
+					}
+
 					VID_SetWindowResolution();
 					/* The coordinator owns a GL-capable drawable, but no context
 					 * or renderer. Every playable engine creates its own context. */
@@ -1911,6 +2097,17 @@ static void VID_SDL_Init(void)
 		Com_Printf("Failed to set window icon");
 	}
 
+	if (!CL_SessionIsWorker()) {
+		// Console input: plain text, no capitalization or autocorrection by the input method
+		SDL_PropertiesID props = SDL_CreateProperties();
+
+		SDL_SetNumberProperty(props, SDL_PROP_TEXTINPUT_TYPE_NUMBER, SDL_TEXTINPUT_TYPE_TEXT);
+		SDL_SetNumberProperty(props, SDL_PROP_TEXTINPUT_CAPITALIZATION_NUMBER, SDL_CAPITALIZE_NONE);
+		SDL_SetBooleanProperty(props, SDL_PROP_TEXTINPUT_AUTOCORRECT_BOOLEAN, false);
+		SDL_StartTextInputWithProperties(sdl_window, props);
+		SDL_DestroyProperties(props);
+	}
+
 	r_swapInterval.modified = true;
 
 	if (!CL_SessionIsCoordinator())
@@ -1922,17 +2119,17 @@ static void VID_SDL_Init(void)
 	}
 
 	//always get/set refresh rate
-	SDL_DisplayMode display_mode;
-	int display_nbr;
-
-	display_nbr = VID_DisplayNumber(true);
-	if (SDL_GetDesktopDisplayMode(display_nbr, &display_mode) == 0) {
-		Cvar_AutoSetInt(&r_displayRefresh, display_mode.refresh_rate);
+	{
+		int display_nbr = VID_DisplayNumber(true);
+		const SDL_DisplayMode *display_mode = SDL_GetDesktopDisplayMode(VID_GetDisplayID(display_nbr));
+		if (display_mode) {
+			Cvar_AutoSetInt(&r_displayRefresh, VID_DisplayModeRefreshRate(display_mode));
+		}
 	}
 
 	glConfig.initialized = true;
 	if (CL_SessionIsWorker())
-		SDL_GetWindowSize(sdl_window, &glConfig.vidWidth, &glConfig.vidHeight);
+		SDL_GetWindowSizeInPixels(sdl_window, &glConfig.vidWidth, &glConfig.vidHeight);
 	CL_SessionsAttachWindow(sdl_window);
 	if (CL_SessionIsCoordinator()) {
 		coordinator_input_applied = false;
@@ -1948,7 +2145,7 @@ static void VID_SwapBuffers (void)
 		return;
 	}
 #endif
-#if defined(__linux__) && defined(SDL_VIDEO_DRIVER_X11)
+#if defined(__linux__) && defined(EZ_SDL_X11_SESSIONS)
 	if (r_swapInterval.integer == 1 && CL_SessionIsWorker()) {
 		if (!session_swap_control_checked) {
 			const char *(*query_extensions)(Display *, int);
@@ -1956,16 +2153,18 @@ static void VID_SwapBuffers (void)
 			const char *extensions, *extension;
 			const char *name = "GLX_OML_sync_control";
 			session_swap_control_checked = true;
-			SDL_VERSION(&session_swap_wm.version);
-			query_extensions = SDL_GL_GetProcAddress("glXQueryExtensionsString");
-			current_context = SDL_GL_GetProcAddress("glXGetCurrentContext");
+			SDL_PropertiesID props = SDL_GetWindowProperties(sdl_window);
+			session_swap_display = SDL_GetPointerProperty(props, SDL_PROP_WINDOW_X11_DISPLAY_POINTER, NULL);
+			session_swap_window = SDL_GetNumberProperty(props, SDL_PROP_WINDOW_X11_WINDOW_NUMBER, 0);
+			query_extensions = (const char *(*)(Display *, int))SDL_GL_GetProcAddress("glXQueryExtensionsString");
+			current_context = (void *(*)(void))SDL_GL_GetProcAddress("glXGetCurrentContext");
 			if (query_extensions && current_context && current_context() &&
-				SDL_GetWindowWMInfo(sdl_window, &session_swap_wm) && session_swap_wm.subsystem == SDL_SYSWM_X11) {
-				extensions = query_extensions(session_swap_wm.info.x11.display, DefaultScreen(session_swap_wm.info.x11.display));
+				session_swap_display && session_swap_window) {
+				extensions = query_extensions(session_swap_display, DefaultScreen(session_swap_display));
 				extension = extensions ? strstr(extensions, name) : NULL;
 				if (extension && (extension == extensions || extension[-1] == ' ') &&
 					(extension[strlen(name)] == ' ' || extension[strlen(name)] == '\0'))
-					session_swap_msc = SDL_GL_GetProcAddress("glXSwapBuffersMscOML");
+					session_swap_msc = (int64_t (*)(Display *, unsigned long, int64_t, int64_t, int64_t))SDL_GL_GetProcAddress("glXSwapBuffersMscOML");
 			}
 		}
 		if (session_swap_msc) {
@@ -1977,7 +2176,7 @@ static void VID_SwapBuffers (void)
 			 * deriving a deadline from those independent serial numbers. OML does
 			 * not implicitly flush rendering commands, so flush them ourselves. */
 			glFlush();
-			if (session_swap_msc(session_swap_wm.info.x11.display, session_swap_wm.info.x11.window, 0, 1, 0) >= 0)
+			if (session_swap_msc(session_swap_display, session_swap_window, 0, 1, 0) >= 0)
 				return;
 			Con_Printf("Session refresh scheduling failed; using SDL buffer swaps.\n");
 			session_swap_msc = NULL;
@@ -2042,7 +2241,7 @@ void R_EndRendering(void)
 {
 	if (CL_SessionIsActive() && r_swapInterval.modified) {
 		if (r_swapInterval.integer == 0) {
-			if (SDL_GL_SetSwapInterval(0)) {
+			if (!SDL_GL_SetSwapInterval(0)) {
 				Con_Printf("vsync: Failed to disable vsync...\n");
 			}
             // MacOS vsync fix
@@ -2052,14 +2251,14 @@ void R_EndRendering(void)
             CGLSetParameter(ctx, kCGLCPSwapInterval, &sync);
             #endif
 		} else if (r_swapInterval.integer == -1) {
-			if (SDL_GL_SetSwapInterval(-1)) {
+			if (!SDL_GL_SetSwapInterval(-1)) {
 				Con_Printf("vsync: Failed to enable late swap tearing (vid_vsync -1), setting vid_vsync 1 instead...\n");
 				Cvar_SetValueByName("vid_vsync", 1);
 			}
 		}
 
 		if (r_swapInterval.integer == 1) {
-			if (SDL_GL_SetSwapInterval(1)) {
+			if (!SDL_GL_SetSwapInterval(1)) {
 				Con_Printf("vsync: Failed to enable vsync...\n");
 			}
 		}
@@ -2092,23 +2291,11 @@ void VID_SetCaption (char *text)
 
 void VID_NotifyActivity(void)
 {
-#ifdef _WIN32
-	SDL_SysWMinfo info;
-	SDL_VERSION(&info.version);
-
-	if (ActiveApp || !vid_flashonactivity.value) {
+	if (!sdl_window || ActiveApp || !vid_flashonactivity.value) {
 		return;
 	}
 
-	if (SDL_GetWindowWMInfo(sdl_window, &info) == SDL_TRUE) {
-		if (info.subsystem == SDL_SYSWM_WINDOWS) {
-			FlashWindow(GetAncestor(info.info.win.window, GA_ROOT), TRUE);
-		}
-	}
-	else {
-		Com_DPrintf("Sys_NotifyActivity: SDL_GetWindowWMInfo failed: %s\n", SDL_GetError());
-	}
-#endif
+	SDL_FlashWindow(sdl_window, SDL_FLASH_BRIEFLY);
 }
 
 void VID_Minimize (void)
@@ -2122,14 +2309,10 @@ void VID_Minimize (void)
 	if (CL_SessionIsCoordinator()) {
 		/* Release native capture before entering the shared window's focus
 		 * transition. Keep the requested settings for the next activation. */
-#if SDL_VERSION_ATLEAST(2, 0, 16)
-		SDL_SetWindowKeyboardGrab(sdl_window, SDL_FALSE);
-		SDL_SetWindowMouseGrab(sdl_window, SDL_FALSE);
-#else
-		SDL_SetWindowGrab(sdl_window, SDL_FALSE);
-#endif
-		SDL_SetRelativeMouseMode(SDL_FALSE);
-		SDL_CaptureMouse(SDL_FALSE);
+		SDL_SetWindowKeyboardGrab(sdl_window, false);
+		SDL_SetWindowMouseGrab(sdl_window, false);
+		SDL_SetWindowRelativeMouseMode(sdl_window, false);
+		SDL_CaptureMouse(false);
 #if defined(_WIN32) && !defined(WITHOUT_WINKEYHOOK)
 		Sys_SessionInputPolicy(0, CL_SessionWindowIsFullscreen(), false);
 #endif
@@ -2142,7 +2325,7 @@ void VID_Restore (void)
 {
 	if (CL_SessionRequestWindowAction(true))
 		return;
-	if (!sdl_window || (SDL_GetWindowFlags(sdl_window) & SDL_WINDOW_INPUT_FOCUS)) {
+	if (!sdl_window || SDL_GetKeyboardFocus() == sdl_window) {
 		return;
 	}
 
@@ -2352,16 +2535,18 @@ static void VID_Restart_f(void)
 
 static void VID_DisplayList_f(void)
 {
-	int displays = SDL_GetNumVideoDisplays();
+	int count = 0;
 	int i;
+	SDL_DisplayID *displays = SDL_GetDisplays(&count);
 
-	for (i = 0; i < displays; i++) {
-		const char *displayname = SDL_GetDisplayName(i);
+	for (i = 0; i < count; i++) {
+		const char *displayname = SDL_GetDisplayName(displays[i]);
 		if (displayname == NULL) {
 			displayname = "Unknown";
 		}
 		Com_Printf("%d: %s\n", i, displayname);
 	}
+	SDL_free(displays);
 }
 
 static void VID_ModeList_f(void)
@@ -2374,7 +2559,7 @@ static void VID_ModeList_f(void)
 	}
 	
 	for (; i < modelist_count; i++) {
-		Com_Printf("%dx%d@%dHz\n", (&modelist[i])->w, (&modelist[i])->h, (&modelist[i])->refresh_rate);
+		Com_Printf("%dx%d@%dHz\n", modelist[i].width, modelist[i].height, modelist[i].refresh_rate);
 	}
 }
 
@@ -2553,12 +2738,13 @@ void VID_CoordinatorFrame(void)
 	VID_ApplySessionInputSettings();
 	if (coordinator_applied_input.grab && !coordinator_applied_input.raw) {
 		SDL_Event event;
-		int x, y, width, height;
+		float x, y;
+		int width, height;
 		SDL_GetWindowSize(sdl_window, &width, &height);
 		SDL_GetMouseState(&x, &y);
 		if (x != width / 2 || y != height / 2) {
 			memset(&event, 0, sizeof(event));
-			event.type = SDL_MOUSEMOTION;
+			event.type = SDL_EVENT_MOUSE_MOTION;
 			event.motion.xrel = x - width / 2;
 			event.motion.yrel = y - height / 2;
 			CL_SessionsForwardInput(&event);

@@ -20,8 +20,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 
 #include "quakedef.h"
 #include <windows.h>
-#include <SDL.h>
-#include <SDL_syswm.h>
+#include <SDL3/SDL.h>
 #include <commctrl.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -80,8 +79,6 @@ void MaskExceptions (void);
 void Sys_PopFPCW (void);
 void Sys_PushFPCW_SetHigh (void);
 
-typedef HRESULT (WINAPI *SetProcessDpiAwarenessFunc)(_In_ DWORD value);
-
 #ifndef WITHOUT_WINKEYHOOK
 
 #ifndef WH_KEYBOARD_LL
@@ -90,8 +87,6 @@ typedef HRESULT (WINAPI *SetProcessDpiAwarenessFunc)(_In_ DWORD value);
 
 static HHOOK WinKeyHook;
 static qbool WinKeyHook_isActive;
-static qbool ScreenSaver_isDisabled = false;
-static qbool PowerOff_isDisabled = false;
 
 LRESULT CALLBACK LLWinKeyHook(int Code, WPARAM wParam, LPARAM lParam);
 void OnChange_sys_disableWinKeys(cvar_t *var, char *string, qbool *cancel);
@@ -104,13 +99,12 @@ static qbool session_input_fullscreen, session_text_entry;
 
 static qbool Sys_InputOwnerActive(void)
 {
-	SDL_SysWMinfo wm;
 	SDL_Window *window = SDL_GetKeyboardFocus();
+	HWND hwnd;
 	if (CL_SessionIsWorker() || !window)
 		return false;
-	SDL_VERSION(&wm.version);
-	return SDL_GetWindowWMInfo(window, &wm) && wm.subsystem == SDL_SYSWM_WINDOWS &&
-		GetForegroundWindow() == wm.info.win.window && !IsIconic(wm.info.win.window);
+	hwnd = SDL_GetPointerProperty(SDL_GetWindowProperties(window), SDL_PROP_WINDOW_WIN32_HWND_POINTER, NULL);
+	return hwnd && GetForegroundWindow() == hwnd && !IsIconic(hwnd);
 }
 
 static void ReleaseKeyHook (void)
@@ -120,7 +114,7 @@ static void ReleaseKeyHook (void)
 		WinKeyHook_isActive = false;
 		/* Intercepted GUI presses bypass SDL's physical key array. Their
 		 * later native releases may be ignored after capture ends. */
-		SDL_SetModState(SDL_GetModState() & ~KMOD_GUI);
+		SDL_SetModState(SDL_GetModState() & ~SDL_KMOD_GUI);
 	}
 }
 
@@ -165,10 +159,10 @@ LRESULT CALLBACK LLWinKeyHook(int Code, WPARAM wParam, LPARAM lParam)
 		return CallNextHookEx(NULL, Code, wParam, lParam);
 	PKBDLLHOOKSTRUCT p = (PKBDLLHOOKSTRUCT)lParam;
 	SDL_Scancode scancode;
-	SDL_Keymod modifier = KMOD_NONE;
+	SDL_Keymod modifier = SDL_KMOD_NONE;
 	switch (p->vkCode) {
-	case VK_LWIN: scancode = SDL_SCANCODE_LGUI; modifier = KMOD_LGUI; break;
-	case VK_RWIN: scancode = SDL_SCANCODE_RGUI; modifier = KMOD_RGUI; break;
+	case VK_LWIN: scancode = SDL_SCANCODE_LGUI; modifier = SDL_KMOD_LGUI; break;
+	case VK_RWIN: scancode = SDL_SCANCODE_RGUI; modifier = SDL_KMOD_RGUI; break;
 	case VK_APPS: scancode = SDL_SCANCODE_APPLICATION; break;
 	case VK_SNAPSHOT: scancode = SDL_SCANCODE_PRINTSCREEN; break;
 	case VK_CAPITAL:
@@ -191,13 +185,13 @@ LRESULT CALLBACK LLWinKeyHook(int Code, WPARAM wParam, LPARAM lParam)
 		SDL_SetModState(mods);
 	}
 	memset(&event, 0, sizeof(event));
-	event.type = down ? SDL_KEYDOWN : SDL_KEYUP;
-	event.key.timestamp = SDL_GetTicks();
+	event.type = down ? SDL_EVENT_KEY_DOWN : SDL_EVENT_KEY_UP;
+	event.key.timestamp = SDL_GetTicksNS();
 	event.key.windowID = window ? SDL_GetWindowID(window) : 0;
-	event.key.state = down ? SDL_PRESSED : SDL_RELEASED;
-	event.key.keysym.scancode = scancode;
-	event.key.keysym.sym = SDL_GetKeyFromScancode(scancode);
-	event.key.keysym.mod = mods;
+	event.key.down = down;
+	event.key.scancode = scancode;
+	event.key.key = SDL_GetKeyFromScancode(scancode, mods, true);
+	event.key.mod = mods;
 	SDL_PushEvent(&event);
 	return 1;
 }
@@ -278,41 +272,6 @@ void OnChange_sys_highpriority (cvar_t *var, char *s, qbool *cancel)
 // SYSTEM IO
 // ===============================================================================
 
-/// turn back on screen saver and monitor power off
-static void Sys_RestoreScreenSaving(void)
-{
-    if (ScreenSaver_isDisabled) {
-        SystemParametersInfo(SPI_SETSCREENSAVEACTIVE, TRUE, 0, SPIF_SENDWININICHANGE);
-    }
-
-	if (PowerOff_isDisabled)
-		SystemParametersInfo(SPI_SETPOWEROFFACTIVE, TRUE, 0, SPIF_SENDWININICHANGE);
-}
-
-/// disable screen saver and monitor power off
-static void Sys_DisableScreenSaving(void)
-{
-	int bIsEnabled = 0;
-
-	// disables screen saver
-	if ( SystemParametersInfo(SPI_GETSCREENSAVEACTIVE, 0, (PVOID)(&bIsEnabled), 0) && bIsEnabled ) 
-	{
-		if ( SystemParametersInfo(SPI_SETSCREENSAVEACTIVE, FALSE, 0, SPIF_SENDWININICHANGE) ) 
-		{
-			ScreenSaver_isDisabled = true;
-		}
-	}
-
-	// disables screen power off
-	if ( SystemParametersInfo(SPI_GETPOWEROFFACTIVE, 0, (PVOID)(&bIsEnabled), 0) && bIsEnabled ) 
-	{
-		if ( SystemParametersInfo(SPI_SETPOWEROFFACTIVE, FALSE, 0, SPIF_SENDWININICHANGE) ) 
-		{
-			PowerOff_isDisabled = true;
-		}
-	}
-}
-
 void Sys_Error (const char *error, ...)
 {
 	va_list argptr;
@@ -329,8 +288,6 @@ void Sys_Error (const char *error, ...)
 	if (qwclsemaphore)
 		CloseHandle (qwclsemaphore);
 
-	Sys_RestoreScreenSaving();
- 
 	exit (1);
 }
 
@@ -406,8 +363,6 @@ void Sys_Quit (void)
 		}
 	}
 
-	Sys_RestoreScreenSaving();
- 
 	exit (0);
 }
 
@@ -509,20 +464,6 @@ void WinCheckOSInfo(void)
 	if (vinfo.dwPlatformId != VER_PLATFORM_WIN32_NT || vinfo.dwMajorVersion < 6 || (vinfo.dwMajorVersion == 6 && vinfo.dwMinorVersion < 1)) {
 		Sys_Error("unezQuake requires at least Windows 7.");
 		return;
-	}
-
-	// Use raw resolutions, not scaled
-	{
-		HMODULE lib = LoadLibrary("Shcore.dll");
-		if (lib != NULL) {
-			SetProcessDpiAwarenessFunc SetProcessDpiAwareness;
-
-			SetProcessDpiAwareness = (SetProcessDpiAwarenessFunc) GetProcAddress(lib, "SetProcessDpiAwareness");
-			if (SetProcessDpiAwareness != NULL) {
-				SetProcessDpiAwareness(2);
-			}
-			FreeLibrary(lib);
-		}
 	}
 }
 
@@ -1137,9 +1078,6 @@ int WINAPI WinMain (HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLin
 		if (*s != '-' && *s != '+')
 			qconsole_log = fopen(s, "a");
 	}
-
-	if (!CL_SessionIsWorker())
-		Sys_DisableScreenSaving();
 
 	// Take the greater of all the available memory or half the total memory,
 	// but at least 8 Mb and no more than 32 Mb, unless they explicitly request otherwise

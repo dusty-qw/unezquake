@@ -401,11 +401,11 @@ int MUI_Browser_Snapshot(mui_server_t *out, int max)
 	// The refresh thread rewrites the server list while updating sources and the server
 	// infos while querying them (phase 2). While it only pings (phase 1), reading is fine,
 	// the classic browser does it too.
-	if (ping_phase > 1 || updating_sources || (ping_phase && SDL_AtomicGet(&rebuild_servers_list))) {
+	if (ping_phase > 1 || updating_sources || (ping_phase && SDL_GetAtomicInt(&rebuild_servers_list))) {
 		return -1;
 	}
 
-	if (SDL_AtomicGet(&rebuild_servers_list)) {
+	if (SDL_GetAtomicInt(&rebuild_servers_list)) {
 		Rebuild_Servers_List();
 	}
 

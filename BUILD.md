@@ -24,6 +24,8 @@ This will locate all system-wide dependencies and show a clear message if a mand
 dependency is not installed. Check the output to see if it matches your expectations
 in regard to optional dependencies.
 
+The client requires SDL3 3.2.12 or newer (3.4.0 or newer on macOS).
+
 When configure phase passes, the build phase will produce a dynamically linked binary.
 The resulting binary can be found in the build directory at `build/ezquake-linux-x86_64`.
 
@@ -58,7 +60,7 @@ and will not have to be rebuilt if only the build directory is removed.
 On Linux, FreeBSD and macOS, the dedicated server presets use CMake 3.25 or
 newer, Ninja Multi-Config and system libraries. Install the development
 packages for PCRE2, libcurl, zlib and minizip. Reverse QTV uses pthreads. The
-server build skips the client, SDL2 and OpenGL dependencies. On FreeBSD, zlib
+server build skips the client, SDL3 and OpenGL dependencies. On FreeBSD, zlib
 is part of the base system and the rest comes from packages:
 
 ```shell
@@ -210,8 +212,9 @@ cmake --build build-static --config Release
 If you haven't compiled a static version before, or if the project has updated the vcpkg
 repository version since last build, this will take a few minutes.
 
-Note that for Linux/BSD builds, you have to install the appropriate X11/Wayland development
-headers for the static build to work with each of those targets.
+Note that the Linux static build supports X11 and Wayland, with ALSA and PipeWire for audio,
+and needs the X11 (including XInput), Wayland, xkbcommon, EGL and libudev development
+headers installed. Use a dynamic build for PulseAudio or D-Bus.
 
 ## Cross-Compilation to Windows
 

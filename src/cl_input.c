@@ -147,7 +147,7 @@ int in_impulse;
 
 void CL_ClearSessionInput(void)
 {
-	extern int mx, my;
+	extern float mx, my;
 	/* +mlook can be a persistent config setting rather than a held key. */
 	kbutton_t *buttons[] = { &in_klook, &in_left, &in_right,
 		&in_forward, &in_back, &in_lookup, &in_lookdown, &in_moveleft,
