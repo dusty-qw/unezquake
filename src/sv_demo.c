@@ -388,18 +388,18 @@ static qbool SV_FinishRecordFile(mvddest_t *d)
 	if ((int)sv_demotxt.value && !SV_WriteRecordTxt(d->record_path))
 		Con_Printf("Couldn't write demo info for %s\n", d->record_path);
 
+	// Preserve the published demo's metadata if its replacement cannot be published.
+	if (!SV_RenameRecordFile(d->record_path, d->final_path)) {
+		Con_Printf("Couldn't move %s to %s: %s\n", d->record_path, d->final_path, strerror(errno));
+		return false;
+	}
+
 	strlcpy(from, SV_RecordTxtPath(d->record_path), sizeof(from));
 	strlcpy(to, SV_RecordTxtPath(d->final_path), sizeof(to));
 	moved_txt = SV_RenameRecordFile(from, to);
 	if (!moved_txt && errno != ENOENT)
 		Con_Printf("Couldn't move %s to %s: %s\n", from, to, strerror(errno));
 
-	if (!SV_RenameRecordFile(d->record_path, d->final_path)) {
-		Con_Printf("Couldn't move %s to %s: %s\n", d->record_path, d->final_path, strerror(errno));
-		if (moved_txt && !SV_RenameRecordFile(to, from))
-			Con_Printf("Couldn't restore %s: %s\n", from, strerror(errno));
-		return false;
-	}
 	if (!moved_txt)
 		Sys_remove(to);
 	return true;
