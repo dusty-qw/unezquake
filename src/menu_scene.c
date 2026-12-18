@@ -390,13 +390,17 @@ static qbool MenuScene_Load(void)
 	unsigned int checksum2;
 	int i;
 
+	// Drop the previous map's package before choosing a background: its brush
+	// models may have the same names as the maps in menu_background_map.
+	CL_ClearState();
+
 	if (!MenuScene_FindMap(path, sizeof(path))) {
 		Com_DPrintf("menu_background: none of '%s' found\n", menu_background_map.string);
 		return false;
 	}
 
 	// Same steps as connecting to a server and receiving its model list, minus the server.
-	CL_ClearState();
+	FS_MapPackage_Mount(path);
 
 	cl.clipmodels[1] = CM_LoadMap(path, true, CM_VIS_AUTO, NULL, &checksum2);
 	R_NewMapPreLoad();

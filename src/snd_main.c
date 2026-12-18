@@ -440,6 +440,27 @@ void S_Shutdown (void)
 	sound_spatialized = false;
 }
 
+void S_FlushSoundCache(void)
+{
+	int i;
+
+	S_StopAllSounds();
+	for (i = 0; i < num_sfx; ++i) {
+		Q_free(known_sfx[i].buf);
+	}
+	if (snd_started) {
+		S_FModCheckExtraSounds();
+
+		// S_UpdateAmbientSounds hands these to the mixer unloaded, which would
+		// then load them on the audio thread through the hunk
+		for (i = 0; s_precache.value && i < NUM_AMBIENTS; ++i) {
+			if (ambient_sfx[i]) {
+				S_LoadSound(ambient_sfx[i]);
+			}
+		}
+	}
+}
+
 static void S_Restart_f (void)
 {
 	int i;
