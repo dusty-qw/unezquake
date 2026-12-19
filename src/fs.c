@@ -2469,6 +2469,26 @@ qbool FS_FileInGameDir(const char *filename)
 	return false;
 }
 
+// Loose image lookups bypass the file cache, so their origin must do so too.
+qbool FS_LooseFileInGameDir(const char *filename)
+{
+	searchpath_t *search;
+	char *normalized = FS_CopyPathWithForwardSlashes(filename);
+	qbool found = false;
+
+	if (normalized) {
+		filename = normalized;
+	}
+	for (search = fs_searchpaths; search && search != fs_base_searchpaths; search = search->next) {
+		if (search->funcs == &osfilefuncs && search->funcs->FindFile(search->handle, NULL, filename, NULL)) {
+			found = true;
+			break;
+		}
+	}
+	Q_free(normalized);
+	return found;
+}
+
 // True when the game directory was named with -game on the command line.
 qbool FS_GameDirFromGameParm(void)
 {

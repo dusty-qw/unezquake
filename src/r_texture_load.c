@@ -325,21 +325,42 @@ static void R_ImageBasename(const char *filename, char *basename, int size)
 	}
 }
 
+// Prefer image files in the active game directory over matching PAK or PK3 entries.
+static vfsfile_t *R_OpenImageFile(const char *name, qbool *in_gamedir)
+{
+	vfsfile_t *file = NULL;
+
+	if (!FS_UnsafeFilename(name) && !FS_HasAmbiguousWindowsPath(name)) {
+		file = FS_OpenVFS(name, "rb", FS_GAME_OS);
+	}
+
+	if (file) {
+		if (in_gamedir) {
+			*in_gamedir = FS_LooseFileInGameDir(name);
+		}
+		return file;
+	}
+	file = FS_OpenVFS(name, "rb", FS_GAME);
+	if (file && in_gamedir) {
+		*in_gamedir = FS_FileInGameDir(name);
+	}
+	return file;
+}
+
 static byte *R_LoadLinkedImage(const char *basename, int matchwidth, int matchheight, int mode, int *real_width, int *real_height, qbool *in_gamedir)
 {
 	char name[MAX_QPATH], link[128];
 	vfsfile_t *file;
 	byte *data;
 	const char *extension;
-	qbool has_target, local_link;
+	qbool has_target, local_link = false, local_target = false;
 	size_t i, length;
 
 	snprintf(name, sizeof(name), "%s.link", basename);
-	file = FS_OpenVFS(name, "rb", FS_GAME);
+	file = R_OpenImageFile(name, in_gamedir ? &local_link : NULL);
 	if (!file) {
 		return NULL;
 	}
-	local_link = in_gamedir && FS_FileInGameDir(name);
 	has_target = VFS_GETS(file, link, sizeof(link)) != NULL;
 	VFS_CLOSE(file);
 	if (!has_target) {
@@ -361,12 +382,12 @@ static byte *R_LoadLinkedImage(const char *basename, int matchwidth, int matchhe
 		if (snprintf(name, sizeof(name), "textures/%s", link) >= (int)sizeof(name)) {
 			return NULL;
 		}
-		file = FS_OpenVFS(name, "rb", FS_GAME);
+		file = R_OpenImageFile(name, in_gamedir ? &local_target : NULL);
 		// The decoder closes the target on success and on failure.
 		data = file ? format->function(file, name, matchwidth, matchheight, real_width, real_height) : NULL;
 		if (data && in_gamedir) {
 			// A mod's link is an explicit replacement, even if its target is shared.
-			*in_gamedir = local_link || FS_FileInGameDir(name);
+			*in_gamedir = local_link || local_target;
 		}
 		return data;
 	}
@@ -374,7 +395,7 @@ static byte *R_LoadLinkedImage(const char *basename, int matchwidth, int matchhe
 }
 
 // Share format and loose-file precedence with the mod-replacement check.
-static vfsfile_t *R_OpenImage(const char *basename, int mode, char *name, size_t name_size, const image_load_format_t **best)
+static vfsfile_t *R_OpenImage(const char *basename, int mode, char *name, size_t name_size, const image_load_format_t **best, qbool *in_gamedir)
 {
 	vfsfile_t *f = NULL;
 	size_t i;
@@ -383,19 +404,23 @@ static vfsfile_t *R_OpenImage(const char *basename, int mode, char *name, size_t
 	for (i = 0; i < sizeof(image_load_formats) / sizeof(image_load_formats[0]); ++i) {
 		const image_load_format_t *format = &image_load_formats[i];
 		vfsfile_t *file = NULL;
+		qbool local_file = false;
 
 		if (mode & format->filter_mask) {
 			continue;
 		}
 
 		snprintf(name, name_size, "%s.%s", basename, format->extension);
-		if ((file = FS_OpenVFS(name, "rb", FS_GAME))) {
+		if ((file = R_OpenImageFile(name, in_gamedir ? &local_file : NULL))) {
 			if (f == NULL || (f->copyprotected && !file->copyprotected)) {
 				if (f) {
 					VFS_CLOSE(f);
 				}
 				f = file;
 				*best = format;
+				if (in_gamedir) {
+					*in_gamedir = local_file;
+				}
 			}
 			else {
 				VFS_CLOSE(file);
@@ -421,7 +446,7 @@ byte* R_LoadImagePixels(const char *filename, int matchwidth, int matchheight, i
 		return data;
 	}
 
-	f = R_OpenImage(basename, mode, name, sizeof(name), &best);
+	f = R_OpenImage(basename, mode, name, sizeof(name), &best, NULL);
 	if (best && f) {
 		if ((data = best->function(f, name, matchwidth, matchheight, real_width, real_height))) {
 			return data;
@@ -454,9 +479,8 @@ qbool R_ImageInGameDir(const char *filename)
 		Q_free(data);
 		return in_gamedir;
 	}
-	file = R_OpenImage(basename, 0, name, sizeof(name), &best);
+	file = R_OpenImage(basename, 0, name, sizeof(name), &best, &in_gamedir);
 	if (file) {
-		in_gamedir = FS_FileInGameDir(name);
 		VFS_CLOSE(file);
 	}
 	return in_gamedir;
