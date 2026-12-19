@@ -653,7 +653,7 @@ png_data *Image_LoadPNGData(vfsfile_t *fin, const char *filename, int matchwidth
 
 	// Check if we were given a non-null file pointer
 	// if so then use it, otherwise try to open the specified filename.
-	if (!fin && !(fin = FS_OpenVFS(filename, "rb", FS_GAME)))
+	if (!fin && !(fin = FS_OpenVFS(filename, "rb", FS_GAME_OVERRIDE)))
 	{
 		return NULL;
 	}
@@ -1172,7 +1172,7 @@ byte *Image_LoadTGA(vfsfile_t *fin, const char *filename, int matchwidth, int ma
 	byte *fileBuffer, *in, *out, *data, *enddata, rgba[4], palette[256 * 4];
 	int filesize;
 
-	if (!fin && !(fin = FS_OpenVFS(filename, "rb", FS_GAME)))
+	if (!fin && !(fin = FS_OpenVFS(filename, "rb", FS_GAME_OVERRIDE)))
 		return NULL;
 	filesize = VFS_GETLEN(fin);
 	fileBuffer = (byte *) Q_malloc(filesize);
@@ -1663,7 +1663,7 @@ byte *Image_LoadJPEG(vfsfile_t *fin, const char *filename, int matchwidth, int m
 	JSAMPARRAY buffer;		// Output row buffer.
 	int size_stride;		// physical row width in output buffer.
 
-	if (!fin && !(fin = FS_OpenVFS(filename, "rb", FS_GAME)))
+	if (!fin && !(fin = FS_OpenVFS(filename, "rb", FS_GAME_OVERRIDE)))
 		return NULL;
 	filesize = VFS_GETLEN(fin);
 
@@ -1797,7 +1797,7 @@ byte *Image_LoadPCX (vfsfile_t *fin, const char *filename, int matchwidth, int m
 	int x, y, dataByte, runLength, width, height;
 	int filesize;
 
-	if (!fin && !(fin = FS_OpenVFS(filename, "rb", FS_GAME)))
+	if (!fin && !(fin = FS_OpenVFS(filename, "rb", FS_GAME_OVERRIDE)))
 		return NULL;
 	filesize = VFS_GETLEN(fin);
 

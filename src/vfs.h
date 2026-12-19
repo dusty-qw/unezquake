@@ -28,6 +28,7 @@
 //=================================
 // The index copies the name and borrows the VFS lookup handle.
 void FS_IndexFile(char *name, void *lookup);
+void FS_IndexIncomplete(void);
 
 typedef struct {
 	struct searchpath_s *search;
@@ -149,7 +150,7 @@ typedef enum
 void FS_FlushFSHash(void);
 int FS_FLocateFile(const char *filename, FSLF_ReturnType_e returntype, flocation_t *loc);
 qbool FS_FileInGameDir(const char *filename);
-qbool FS_LooseFileInGameDir(const char *filename);
+vfsfile_t *FS_OpenGameOverride(const char *filename, qbool *in_gamedir);
 qbool FS_GameDirFromGameParm(void);
 
 #endif /* __VFS_H__ */
