@@ -205,6 +205,7 @@ void FS_SaveGameDirectory(char* buffer, int buffer_size);
 extern cvar_t mod_loadmappackages;
 void FS_MapPackage_Mount(const char *bspname);
 qbool FS_MapPackage_Unmount(void);
+qbool FS_FileInMapPackage(const char *filename);
 #endif
 
 #endif // __FS_H__

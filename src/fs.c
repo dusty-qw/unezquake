@@ -2744,6 +2744,21 @@ static qbool FS_MapPackage_IsHandle(const void *handle)
 	return map_package && map_package->handle == handle;
 }
 
+qbool FS_FileInMapPackage(const char *filename)
+{
+	flocation_t loc;
+	char *normalized;
+	qbool found;
+
+	if (!map_package) {
+		return false;
+	}
+	normalized = FS_CopyPathWithForwardSlashes(filename);
+	found = FS_FLocateFile(normalized ? normalized : filename, FSLFRT_IFFOUND, &loc) && loc.search == map_package;
+	Q_free(normalized);
+	return found;
+}
+
 // The tail is searched last and lies past the base paths, which FS_SetGamedir
 // doesn't free.
 static void FS_MapPackage_Link(void)
@@ -2860,9 +2875,9 @@ static qbool FS_MapPackage_IsLitPath(const char *name)
 	return !FS_FLocateFile(va("lits/%s", name + 5), FSLFRT_IFFOUND, NULL);
 }
 
-// The server supplies the archive, so it may add map content only, and an image
-// or model only where no format of it is installed, as the loaders take the
-// first format they find. Must run before the package is linked.
+// The server supplies the archive, so it may add map content only. Images need
+// filtering across formats; model replacements are resolved by Mod_LoadModel.
+// Must run before the package is linked.
 static qbool FS_MapPackage_Accept(const char *name, unsigned long size)
 {
 	const char *ext;
@@ -2885,7 +2900,7 @@ static qbool FS_MapPackage_Accept(const char *name, unsigned long size)
 	}
 	else if (FS_MapPackage_HasExtension(ext, map_package_model_exts)) {
 		if (!Q_has_prefix(name, strcmp(ext, "bsp") ? "progs/" : "maps/") ||
-			FS_MapPackage_IsInstalled(name, map_package_model_exts)) {
+			FS_FLocateFile(name, FSLFRT_IFFOUND, NULL)) {
 			return false;
 		}
 	}
@@ -2950,10 +2965,8 @@ static void FS_MapPackage_Open(const char *bspname)
 	}
 
 	Com_DPrintf("%s: mounting %d of %d map package entries\n", bspname, map_package_accepted, map_package_seen);
-	if (!map_package_accepted) {
-		zipfilefuncs.ClosePath(handle);
-		return;
-	}
+	// Keep even a fully filtered package: fs_restart can remove an installed
+	// replacement, making one of its entries usable again.
 
 	search = Q_calloc(1, sizeof(*search));
 	search->funcs = &zipfilefuncs;
@@ -3413,6 +3426,14 @@ void FS_ReloadPackFilesFlags(FS_Load_File_Types reloadflags)
 
 #ifndef SERVERONLY
 	if (map_package) {
+#ifdef WITH_ZIP
+		// Recheck installed alternatives against the rebuilt paths, while the
+		// package is still unlinked. Keep its archive and open streams alive.
+		map_package_seen = map_package_accepted = 0;
+		if (!FSZIP_RefreshFilter(map_package->handle, FS_MapPackage_Accept)) {
+			Com_DPrintf("%s: could not refresh map package entries\n", map_package_bsp);
+		}
+#endif
 		FS_MapPackage_Link();
 	}
 #endif

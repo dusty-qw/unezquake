@@ -121,6 +121,7 @@ typedef struct zipfile_s
 	char filename[MAX_OSPATH];
 	unzFile handle;
 	int		numfiles;
+	int		maxfiles;
 	packfile_t	*files;
 
 #ifdef HASH_FILESYSTEM
@@ -488,39 +489,21 @@ static int FSZIP_EnumerateFiles (void *handle, char *match, int (*func)(char *, 
 // A central directory entry takes at least this many bytes of the archive.
 #define FSZIP_MIN_CENTRAL_ENTRY_SIZE 46
 
-// Returns a handle that owns raw, or NULL, leaving raw to the caller. With
-// through_vfs minizip reads the archive through raw, else it opens desc by path.
-static void *FSZIP_Open(vfsfile_t *raw, const char *desc, qbool through_vfs, qbool (*accept)(const char *name, unsigned long size))
+// The table allocation stays put so a rebuild cannot invalidate its storage.
+// Existing streams retain their central-directory offsets and resume normally.
+qbool FSZIP_RefreshFilter(void *handle, qbool (*accept)(const char *name, unsigned long size))
 {
-	int i, r, numentries;
-
-	zipfile_t *zip;
+	zipfile_t *zip = handle;
 	packfile_t *pf;
-	unz_global_info64 info;
+	int i, r;
 
-	zip   = (zipfile_t *) Q_calloc(1, sizeof(*zip));
-	strlcpy (zip->filename, desc, sizeof (zip->filename));
-	FSZIP_CreteFileFuncs(&(zip->zlib_funcs));
-	zip->zlib_funcs.opaque = raw;
-	zip->raw = raw;
-	zip->handle = unzOpen2(desc, through_vfs ? &zip->zlib_funcs : NULL);
-	if (!zip->handle) goto fail;
-
-	if (unzGetGlobalInfo64(zip->handle, &info) != UNZ_OK)
-		goto fail;
-	if (through_vfs && info.number_entry > FSZIP_MAX_VFS_ENTRIES)
-		goto fail;
-	// the second bound keeps the file table's size in an int, so it can't
-	// wrap a 32-bit size_t either
-	if (info.number_entry > VFS_GETLEN(raw) / FSZIP_MIN_CENTRAL_ENTRY_SIZE || info.number_entry > INT_MAX / sizeof(packfile_t)) {
-		Com_Printf("%s: corrupt zip archive with %llu entries\n", desc, (unsigned long long)info.number_entry);
-		goto fail;
+	if (zip->currentfile) {
+		unzCloseCurrentFile(zip->handle);
+		zip->currentfile = NULL;
 	}
-	numentries = (int)info.number_entry;
-
-	zip->files = Q_malloc(numentries * sizeof(packfile_t));
+	zip->numfiles = 0;
 	if (unzGoToFirstFile(zip->handle) != UNZ_OK) goto fail;
-	for (i = 0; i < numentries; i++) {
+	for (i = 0; i < zip->maxfiles; i++) {
 		unz_file_info64 file_info;
 
 		pf = &zip->files[zip->numfiles];
@@ -548,6 +531,46 @@ static void *FSZIP_Open(vfsfile_t *raw, const char *desc, qbool through_vfs, qbo
 			goto fail;
 		}
 	}
+
+	return true;
+
+fail:
+	zip->numfiles = 0;
+	return false;
+}
+
+// Returns a handle that owns raw, or NULL, leaving raw to the caller. With
+// through_vfs minizip reads the archive through raw, else it opens desc by path.
+static void *FSZIP_Open(vfsfile_t *raw, const char *desc, qbool through_vfs, qbool (*accept)(const char *name, unsigned long size))
+{
+	int numentries;
+
+	zipfile_t *zip;
+	unz_global_info64 info;
+
+	zip   = (zipfile_t *) Q_calloc(1, sizeof(*zip));
+	strlcpy (zip->filename, desc, sizeof (zip->filename));
+	FSZIP_CreteFileFuncs(&(zip->zlib_funcs));
+	zip->zlib_funcs.opaque = raw;
+	zip->raw = raw;
+	zip->handle = unzOpen2(desc, through_vfs ? &zip->zlib_funcs : NULL);
+	if (!zip->handle) goto fail;
+
+	if (unzGetGlobalInfo64(zip->handle, &info) != UNZ_OK)
+		goto fail;
+	if (through_vfs && info.number_entry > FSZIP_MAX_VFS_ENTRIES)
+		goto fail;
+	// the second bound keeps the file table's size in an int, so it can't
+	// wrap a 32-bit size_t either
+	if (info.number_entry > VFS_GETLEN(raw) / FSZIP_MIN_CENTRAL_ENTRY_SIZE || info.number_entry > INT_MAX / sizeof(packfile_t)) {
+		Com_Printf("%s: corrupt zip archive with %llu entries\n", desc, (unsigned long long)info.number_entry);
+		goto fail;
+	}
+	numentries = (int)info.number_entry;
+
+	zip->files = Q_malloc(numentries * sizeof(packfile_t));
+	zip->maxfiles = numentries;
+	if (!FSZIP_RefreshFilter(zip, accept)) goto fail;
 
 	zip->references = 1;
 	zip->currentfile = NULL;

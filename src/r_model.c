@@ -281,7 +281,14 @@ static model_t *Mod_LoadModelEx(model_t *mod, qbool crash, qbool tolerant)
 		char newname[MAX_QPATH];
 		COM_StripExtension(mod->name, newname, sizeof(newname));
 		COM_DefaultExtension(newname, ".md3", sizeof(newname));
-		buf = (unsigned *)FS_LoadGameTempFile(newname, &filesize);
+		// A packaged replacement must not hide an installed original. Keep
+		// normal MD3 preference when both models come from the package.
+		if (FS_FileInMapPackage(newname) && !FS_FileInMapPackage(mod->name)) {
+			buf = (unsigned *)FS_LoadGameTempFile(mod->name, &filesize);
+		}
+		if (!buf) {
+			buf = (unsigned *)FS_LoadGameTempFile(newname, &filesize);
+		}
 	}
 
 	// load the file
