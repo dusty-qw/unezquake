@@ -106,6 +106,8 @@ void Draw_SetConsoleAlignedHud(qbool enabled);
 void Draw_Init(void);
 void Draw_Shutdown(void);
 void Draw_Character(float x, float y, int num);
+void Draw_SizedCharacter(float x, float y, int num, float width, float height, qbool flip_y);
+void Draw_StringVerticalGradient(float x, float y, const char* text, color_t top, color_t bottom);
 void Draw_CharacterW(float x, float y, wchar num);
 float Draw_CharacterWSP(float x, float y, wchar num, float scale, qbool proportional);
 void Draw_SubPic(float x, float y, mpic_t *pic, int srcx, int srcy, int width, int height);

@@ -43,6 +43,7 @@ void M_DrawTextBox (int x, int y, int width, int lines);
 void M_Menu_Quit_f (void);
 void M_Demos_Playlist_stop_f (void);
 void M_Menu_ServerList_f (void);
+void M_Menu_Browser_f(void);
 void M_DrawTransPic (int x, int y, mpic_t *pic);
 void M_DrawPic (int x, int y, mpic_t *pic);
 void M_PrintWhite (int cx, int cy, char *str);

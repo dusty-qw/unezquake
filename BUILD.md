@@ -24,7 +24,9 @@ This will locate all system-wide dependencies and show a clear message if a mand
 dependency is not installed. Check the output to see if it matches your expectations
 in regard to optional dependencies.
 
-The client requires SDL3 3.2.12 or newer (3.4.0 or newer on macOS).
+The client requires SDL3 3.2.12 or newer (3.4.0 or newer on macOS), and
+c-ares 1.16.0 or newer for server browser DNS. On Debian/Ubuntu, install
+`libc-ares-dev`; on Fedora or Void, `c-ares-devel`; on Arch, `c-ares`.
 
 When configure phase passes, the build phase will produce a dynamically linked binary.
 The resulting binary can be found in the build directory at `build/ezquake-linux-x86_64`.

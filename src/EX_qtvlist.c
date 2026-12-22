@@ -669,7 +669,7 @@ qbool qtvlist_has_stream(const char *address)
 	int port = PORT_SERVER;
 	qbool found;
 
-	if (qtvlist_mutex == NULL || root == NULL || address == NULL) {
+	if (qtvlist_mutex == NULL || address == NULL) {
 		return false;
 	}
 
@@ -694,7 +694,7 @@ qbool qtvlist_has_stream(const char *address)
 	}
 
 	// never block the menu while the list is being downloaded
-	if (SDL_TryLockMutex(qtvlist_mutex) != 0) {
+	if (!SDL_TryLockMutex(qtvlist_mutex)) {
 		return false;
 	}
 	found = qtvlist_find_qtvaddress(qwserver, port) != NULL;

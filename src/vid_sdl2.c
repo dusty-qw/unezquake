@@ -22,6 +22,7 @@
  */
 
 #include "quakedef.h"
+#include "sb_backend.h"
 
 #include "csqc_client.h"
 
@@ -1322,6 +1323,10 @@ static void HandleEvents(void)
 			CL_SessionDropFile(event.drop.data);
 			break;
 		}
+		default:
+			if (event.type >= SDL_EVENT_USER)
+				SB_BackendCompletionEvent(event.type);
+			break;
 		}
 	}
 

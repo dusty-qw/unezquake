@@ -147,7 +147,6 @@ struct BrowserCache {
 	unsigned int revision = 0;
 	double last_snapshot = -1000.0;
 	bool have_snapshot = false;
-	int previous_count = 0;
 	mui_browser_status_t status;
 };
 BrowserCache browser;
@@ -489,19 +488,12 @@ void UpdateBrowser()
 	double interval = browser.status.refreshing ? 1.0 : 3.0;
 
 	if (!browser.have_snapshot || browser.status.revision != browser.revision || client.realtime - browser.last_snapshot > interval) {
-		browser.servers.resize(1000);
+		browser.servers.resize(std::max(0, browser.status.server_count));
 		int count = MUI_Browser_Snapshot(browser.servers.data(), (int)browser.servers.size());
-		if (count >= 0) {
-			browser.servers.resize(count);
-			browser.revision = browser.status.revision;
-			browser.last_snapshot = client.realtime;
-			browser.have_snapshot = true;
-		}
-		else {
-			// list is being rewritten: keep the previous snapshot
-			browser.servers.resize(browser.previous_count);
-		}
-		browser.previous_count = (int)browser.servers.size();
+		browser.servers.resize(count);
+		browser.revision = browser.status.revision;
+		browser.last_snapshot = client.realtime;
+		browser.have_snapshot = true;
 	}
 }
 

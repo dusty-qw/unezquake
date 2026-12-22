@@ -35,7 +35,6 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #endif
 #include <SDL3/SDL.h>
 #include "quakedef.h"
-#include "EX_browser.h"
 #include "fs.h"
 #include "gl_model.h"
 #include "rulesets.h"
@@ -47,6 +46,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #include "keys.h"
 #include "cl_session.h"
 #include "config_manager.h"
+#include "sb_backend.h"
 #include "EX_qtvlist.h"
 #include "r_renderer.h"
 #include "central.h"
@@ -534,8 +534,6 @@ static void Commands_For_Configs_Init (void)
 	extern void MT_MapGroup_f (void);
 	extern void MT_AddSkyGroups (void);
 	extern void MT_SkyGroup_f (void);
-	extern void SB_SourceUnmarkAll(void);
-	extern void SB_SourceMark(void);
 	extern void LoadConfig_f(void);
 
 	//disconnect: fix it if i forgot something
@@ -555,9 +553,7 @@ static void Commands_For_Configs_Init (void)
 	MT_AddSkyGroups ();
 	Cmd_AddCommand ("skygroup", MT_SkyGroup_f);
 	Cmd_AddCommand ("allskins", Skin_AllSkins_f);
-
-	Cmd_AddCommand ("sb_sourceunmarkall", SB_SourceUnmarkAll);
-	Cmd_AddCommand ("sb_sourcemark", SB_SourceMark);
+	SB_BackendRegisterSourceCommands();
 
 	Nick_Init();
 }
@@ -702,7 +698,6 @@ void Host_Init (int argc, char **argv, int default_memsize)
 
 	Commands_For_Configs_Init ();
 	Host_RegisterLegacyCvars();
-	Browser_Init2();
 	ConfigManager_Init();
 	ResetBinds();
 	Cfg_ExecuteDefaultConfig();

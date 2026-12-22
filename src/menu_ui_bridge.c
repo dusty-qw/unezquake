@@ -24,7 +24,7 @@ See the GNU General Public License for more details.
 #include "menu_options.h"
 #include "settings.h"
 #include "settings_page.h"
-#include "EX_browser.h"
+#include "sb_backend.h"
 #include "EX_qtvlist.h"
 #include "qsound.h"
 #include "r_texture.h"
@@ -36,11 +36,7 @@ See the GNU General Public License for more details.
 
 extern cvar_t cl_confirmquit;
 extern cvar_t menu_advanced;
-extern cvar_t sb_autoupdate;
 extern cvar_t name;
-extern int ping_phase;
-extern double ping_pos;
-extern int updating_sources;
 extern unsigned d_8to24table[256];
 
 unsigned int GL_TextureNameFromReference(texture_ref ref);
@@ -326,27 +322,49 @@ void MUI_FlushTextures(void)
 // server browser
 //=============================================================================
 
-static unsigned int mui_browser_revision = 1;
-static int mui_last_phase = -1, mui_last_updating = -1, mui_last_count = -1;
-static qbool mui_browser_refreshed;
-
-static int MUI_KeyInt(server_data *s, char *key)
+// The client thread owns the view. Copy its rows before issuing another backend command.
+static const sb_browser_view_t *MUI_Browser_View(void)
 {
-	char *value = ValueForKey(s, key);
+	const sb_browser_view_t *view = SB_BackendUpdateView();
+	netadr_t added;
+	uint64_t ping_id;
+	size_t i;
 
-	return value ? atoi(value) : 0;
+	if (SB_BackendTakeAddedServer(&added, &ping_id)) {
+		SB_BackendCancelAddedPing(ping_id);
+		// Include Unbound alongside the selected sources so the new row is visible.
+		for (i = 0; view && i < view->source_count; ++i) {
+			if (view->sources[i].id == SB_UNBOUND_SOURCE_ID && !view->sources[i].selected) {
+				SB_BackendSelectSourceById(SB_UNBOUND_SOURCE_ID, true);
+				break;
+			}
+		}
+		SB_BackendRefreshRowStatus(&added);
+		view = SB_BackendUpdateView();
+	}
+	return view;
 }
 
-static void MUI_ServerMode(server_data *s, char *mode, size_t size)
+static char *MUI_ServerKey(const sb_browser_row_t *s, char *key)
 {
-	char *value = ValueForKey(s, "mode");
-	int teamplay = MUI_KeyInt(s, "teamplay");
-	int maxclients = MUI_KeyInt(s, "maxclients");
+	return s->serverinfo ? Info_ValueForKey(s->serverinfo, key) : "";
+}
 
-	if (value && value[0]) {
+static int MUI_KeyInt(const sb_browser_row_t *s, char *key)
+{
+	return atoi(MUI_ServerKey(s, key));
+}
+
+static void MUI_ServerMode(const sb_browser_row_t *s, char *mode, size_t size)
+{
+	char *value = MUI_ServerKey(s, "mode");
+	int teamplay = MUI_KeyInt(s, "teamplay");
+	int maxclients = s->info.maxclients;
+
+	if (value[0]) {
 		MUI_PlainText(mode, value, size);
 	}
-	else if (!strcasecmp(s->display.gamedir, "fortress")) {
+	else if (!strcasecmp(s->info.gamedir, "fortress")) {
 		strlcpy(mode, "TF", size);
 	}
 	else if (MUI_KeyInt(s, "coop")) {
@@ -379,106 +397,92 @@ static qbool MUI_ServerInProgress(const mui_server_t *server)
 
 void MUI_Browser_Status(mui_browser_status_t *out)
 {
-	memset(out, 0, sizeof(*out));
-	out->updating_sources = updating_sources != 0;
-	out->refreshing = ping_phase != 0 || updating_sources;
-	out->progress = (float)bound(0, ping_pos, 1);
-	out->server_count = serversn;
+	static uint64_t rows_revision, ping_revision, status_revision, source_revision;
+	static unsigned int revision;
+	static qbool refreshing;
+	const sb_browser_view_t *view = MUI_Browser_View();
+	size_t i, complete = 0;
 
-	if (ping_phase != mui_last_phase || updating_sources != mui_last_updating || serversn != mui_last_count) {
-		mui_last_phase = ping_phase;
-		mui_last_updating = updating_sources;
-		mui_last_count = serversn;
-		mui_browser_revision++;
+	memset(out, 0, sizeof(*out));
+	if (!view)
+		return;
+	out->updating_sources = view->source_pending != 0;
+	out->refreshing = out->updating_sources || view->status == SB_POLLING || SB_BackendRoutePending();
+	out->server_count = (int)view->count;
+	for (i = 0; i < view->count; ++i)
+		complete += view->rows[i].reply != SB_WAITING;
+	out->progress = view->count ? (float)complete / view->count : 0;
+	if (rows_revision != view->rows_revision || ping_revision != view->ping_revision ||
+	    status_revision != view->status_revision || source_revision != view->source_revision ||
+	    refreshing != out->refreshing) {
+		rows_revision = view->rows_revision;
+		ping_revision = view->ping_revision;
+		status_revision = view->status_revision;
+		source_revision = view->source_revision;
+		refreshing = out->refreshing;
+		++revision;
 	}
-	out->revision = mui_browser_revision;
+	out->revision = revision;
 }
 
 int MUI_Browser_Snapshot(mui_server_t *out, int max)
 {
-	int i, j, count = 0;
+	const sb_browser_view_t *view = MUI_Browser_View();
+	size_t i, j;
+	int count = 0;
 
-	// The refresh thread rewrites the server list while updating sources and the server
-	// infos while querying them (phase 2). While it only pings (phase 1), reading is fine,
-	// the classic browser does it too.
-	if (ping_phase > 1 || updating_sources || (ping_phase && SDL_GetAtomicInt(&rebuild_servers_list))) {
-		return -1;
-	}
-
-	if (SDL_GetAtomicInt(&rebuild_servers_list)) {
-		Rebuild_Servers_List();
-	}
-
-	SB_ServerList_Lock();
-	for (i = 0; i < serversn && count < max; i++) {
-		server_data *s = servers[i];
-		mui_server_t *server = &out[count];
-		char *value;
-
-		if (!s) {
-			continue;
-		}
+	for (i = 0; view && i < view->count && count < max; ++i) {
+		const sb_browser_row_t *s = &view->rows[i];
+		mui_server_t *server = &out[count++];
+		uint32_t route_ping = SB_BackendRoutePing(i);
 
 		memset(server, 0, sizeof(*server));
 		strlcpy(server->address, NET_AdrToString(s->address), sizeof(server->address));
-		value = ValueForKey(s, "hostname");
-		MUI_PlainText(server->name, value && value[0] ? value : s->display.name, sizeof(server->name));
-		MUI_PlainText(server->map, s->display.map, sizeof(server->map));
-		MUI_PlainText(server->gamedir, s->display.gamedir, sizeof(server->gamedir));
-		MUI_PlainText(server->status, ValueForKey(s, "status"), sizeof(server->status));
+		MUI_PlainText(server->name, s->info.hostname[0] ? s->info.hostname : server->address, sizeof(server->name));
+		MUI_PlainText(server->map, s->info.map, sizeof(server->map));
+		MUI_PlainText(server->gamedir, s->info.gamedir, sizeof(server->gamedir));
+		MUI_PlainText(server->status, MUI_ServerKey(s, "status"), sizeof(server->status));
 		MUI_ServerMode(s, server->mode, sizeof(server->mode));
-		server->ping = s->ping;
-		server->players = s->playersn;
-		server->spectators = s->spectatorsn;
-		server->max_players = MUI_KeyInt(s, "maxclients");
+		server->ping = s->rtt;
+		if (route_ping != SB_ROUTE_RTT_UNKNOWN)
+			server->ping = min(route_ping, INT_MAX);
+		server->players = max(0, s->info.players);
+		server->spectators = max(0, s->info.spectators);
+		server->max_players = max(0, s->info.maxclients);
 		server->max_spectators = MUI_KeyInt(s, "maxspectators");
-		server->timelimit = MUI_KeyInt(s, "timelimit");
-		server->fraglimit = MUI_KeyInt(s, "fraglimit");
-		// QTV relays show up in the master lists as servers with no map and lots of slots
-		server->proxy = s->qizmo || s->qwfwd || ValueForKey(s, "*QTV") || ValueForKey(s, "*qtv") || !server->map[0];
+		server->timelimit = max(0, s->info.timelimit);
+		server->fraglimit = max(0, s->info.fraglimit);
+		server->proxy = s->info.qizmo || s->info.proxy || MUI_ServerKey(s, "*QTV")[0] ||
+		                MUI_ServerKey(s, "*qtv")[0] || !server->map[0];
 
-		for (j = 0; j < s->playersn + s->spectatorsn && server->player_count < MUI_MAX_SERVER_PLAYERS; j++) {
-			playerinfo *p = s->players[j];
-			mui_player_t *player = &server->player[server->player_count];
+		for (j = 0; s->roster && j < s->roster->count && server->player_count < MUI_MAX_SERVER_PLAYERS; ++j) {
+			const sb_player_t *p = &s->roster->players[j];
+			mui_player_t *player = &server->player[server->player_count++];
 
-			if (!p) {
-				continue;
-			}
 			MUI_PlainText(player->name, p->name, sizeof(player->name));
 			MUI_PlainText(player->team, p->team, sizeof(player->team));
 			player->frags = p->frags;
 			player->ping = p->ping;
-			player->time = p->time;
-			// the browser already turned the player's colors into palette indexes
-			player->top_color = p->top;
-			player->bottom_color = p->bottom;
-			player->spectator = p->spec;
-			server->player_count++;
+			player->time = p->minutes;
+			player->top_color = Sbar_ColorForMap(p->top);
+			player->bottom_color = Sbar_ColorForMap(p->bottom);
+			player->spectator = p->spectator;
 		}
 
 		server->in_progress = MUI_ServerInProgress(server);
 		server->has_qtv = !server->proxy && server->players > 0 && qtvlist_has_stream(server->address);
-		count++;
 	}
-	SB_ServerList_Unlock();
-
 	return count;
 }
 
 void MUI_Browser_Refresh(mui_bool full)
 {
-	// first visit: only refresh if the classic browser would have (sb_autoupdate)
-	if (full < 0) {
-		if (mui_browser_refreshed || (!sb_autoupdate.integer && serversn > 0)) {
-			return;
-		}
-		full = true;
-	}
-
-	mui_browser_refreshed = true;
-	if (!ping_phase && !updating_sources) {
-		GetServerPingsAndInfos(full);
-	}
+	if (full < 0)
+		SB_BackendOpen();
+	else if (full)
+		SB_BackendRefreshSources(true);
+	else
+		SB_BackendRefresh(NULL);
 }
 
 static void MUI_Browser_Connect(const char *address, qbool spectator)
@@ -494,7 +498,7 @@ static void MUI_Browser_Connect(const char *address, qbool spectator)
 			adr.port = htons(PORT_SERVER);
 		}
 		Cbuf_AddText(spectator ? "spectator 1\n" : "spectator 0\n");
-		SB_PingTree_ConnectBestPath(&adr);
+		Cbuf_AddText(va("connectbr %s\n", NET_AdrToString(adr)));
 	}
 	else {
 		Cbuf_AddText(va("%s %s\n", spectator ? "observe" : "join", address));
