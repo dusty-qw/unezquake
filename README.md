@@ -34,6 +34,14 @@ includes quick access to Resume, Disconnect, and Join/Observe controls.
  * `menu_background_map` - Space-separated list of background maps to be picked at random
  * `menu_classic` - Set to `1` to use the classic menus, or `0` for the new menus (default)
 
+External QuakeC menus are optional. Install a compatible `menu.dat` in your game
+directory, then run `forceqmenu 0` followed by `menu_restart`. To return to the
+built-in menus, run `forceqmenu 1` followed by `menu_restart` (`1` is the default).
+You can also select **Menu Source** and **Apply Menu Source** under Settings > Misc.
+`menu_classic` selects the built-in menus and requires a client restart.
+Missing or failed external menus fall back to that selection; Escape returns
+from a built-in page opened over an external menu to the external menu.
+
 ### EZCSQC Antilag Support
 unezQuake supports **NEW** EZCSQC antilag and extended prediction functionality, including enhanced weapon prediction, audio prediction, smoothing, and high-confidence explosion prediction. The default values are highly recommended.
 

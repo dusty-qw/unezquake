@@ -59,7 +59,7 @@ void R_BrushModelCreateVBO(void);
 // Grow CPU index storage for the surfaces actually submitted this frame.
 void R_BrushModelEnsureIndexCapacity(size_t required);
 
-#define BRUSHMODEL_MAX_SURFACE_EXTENTS +999999999
-#define BRUSHMODEL_MIN_SURFACE_EXTENTS -999999999
+#define BRUSHMODEL_MAX_SURFACE_EXTENTS +999999999.0f
+#define BRUSHMODEL_MIN_SURFACE_EXTENTS -999999999.0f
 
 #endif // R_BRUSHMODEL_HEADER

@@ -50,6 +50,8 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #include "utils.h"
 #include "qsound.h"
 #include "menu.h"
+#include "menuqc.h"
+#include "cl_http.h"
 #include "image.h"
 #ifndef _WIN32
 #include <netdb.h>
@@ -2444,6 +2446,7 @@ void CL_Init (void)
 	Help_Init();
 	M_Init ();
 	qtvlist_init();
+	MenuQC_Init();
 	EX_FileList_Init();
 
 	SList_Init ();
@@ -2477,6 +2480,8 @@ void CL_Init (void)
 	if (CL_SessionNumber() == 1)
 		CL_InitDiscord();
 #endif
+
+	MenuQC_Load();
 }
 
 //============================================================================
@@ -2873,6 +2878,9 @@ void CL_Frame(double time)
 
 	r_refdef2.time = cl.time;
 
+	// still pending when an error ended the last frame
+	Rulesets_ReloadCheck();
+
 	// get new key events
 	if (cl_independentPhysics.value == 0)
 	{
@@ -3011,6 +3019,8 @@ void CL_Frame(double time)
 		}
 	}
 
+	MenuQC_Frame();
+
 	if (!CL_SessionIsActive())
 		goto session_background;
 	VID_ReloadCheck();
@@ -3018,6 +3028,7 @@ void CL_Frame(double time)
 #ifdef FTE_PEXT_CSQC
 	CL_EZCSQC_PrepareParticleFrame();
 #endif
+	R_AliasModelBuffersFrame();
 
 	R_ParticleFrame();
 
@@ -3153,6 +3164,8 @@ void CL_Shutdown (void)
 	CL_ShutdownDiscord();
 #endif
 	CL_Disconnect();
+	MenuQC_Shutdown();
+	CL_HTTP_Shutdown();
 	Q_free(cl_visents.list);
 	cl_visents.capacity = 0;
 	PScript_Shutdown();

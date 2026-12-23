@@ -172,6 +172,7 @@ const char* amf_tracker_frags_enum[] = {"off", "related", "all" };
 
 // keep in sync with menu_fonts[] in menu_imgui.cpp
 const char* menu_font_enum[] = { "unezQuake", "Oxanium", "Orbitron", "Rajdhani", "Chakra Petch", "Exo 2", "Saira", "Titillium Web", "Russo One", "Share Tech Mono" };
+const char* menu_source_enum[] = { "External (menu.dat)", "Built-in" };
 const char* mvdautohud_enum[] = { "off", "simple", "customizable" };
 const char* mvdautotrack_enum[] = { "off", "auto", "custom", "multitrack", "simple" };
 const char* funcharsmode_enum[] = { "ctrl+key", "ctrl+y" };
@@ -199,7 +200,7 @@ extern cvar_t mvd_autotrack, mvd_moreinfo, mvd_status, cl_weaponpreselect, cl_we
 	scr_sshot_dir, log_dir, cl_nolerp, cl_confirmquit, log_readable, ignore_flood, ignore_flood_duration, con_timestamps, scr_consize, scr_conspeed, cl_chatmode, cl_chasecam,
 	enemyforceskins, teamforceskins, vid_vsync_lag_fix, cl_sayfilter_coloredtext, cl_sayfilter_sendboth,
 	mvd_autotrack_lockteam, qtv_adjustbuffer, cl_earlypackets, cl_useimagesinfraglog, con_completion_format, menu_ingame, sys_inactivesound,
-	menu_classic, cl_sessions, menu_news, menu_logo, menu_font
+	menu_classic, cl_sessions, menu_news, menu_logo, menu_font, forceqmenu
 ;
 
 #ifdef _WIN32
@@ -319,6 +320,11 @@ const char* in_raw_enum[] = { "off", "on" };
 const char* in_m_os_parameters_enum[] = { "off", "Keep accel settings", "Keep speed settings", "Keep all settings" };
 
 void Menu_Input_Restart(void) { Cbuf_AddText("in_restart\n"); }
+
+static void Menu_Options_RestartMenu(void)
+{
+	Cbuf_AddText("menu_restart\n");
+}
 
 settings_page settbinds;
 
@@ -1266,6 +1272,9 @@ setting settmisc_arr[] = {
 
 	//Menus
 	ADDSET_SEPARATOR("Menus"),
+	ADDSET_NAMED	("Menu Source", forceqmenu, menu_source_enum),
+	ADDSET_ACTION	("Apply Menu Source", Menu_Options_RestartMenu,
+		"Applies the menu source. External menus require an installed menu.dat; a missing or failed module uses the built-in menus."),
 	ADDSET_BOOL		("Classic Menus", menu_classic),
 	ADDSET_BOOL		("What's New Card", menu_news),
 	ADDSET_BOOL		("Logo Image", menu_logo),

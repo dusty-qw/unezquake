@@ -404,13 +404,13 @@ int CL_CalcNetStatistics(
     samples_pending = 0;
 
     ping_sum = 0;
-    ping_min =  99999999;
-    ping_max = -99999999;
+    ping_min =  99999999.0f;
+    ping_max = -99999999.0f;
     ping_dev_sum = 0;
 
     f_sum = 0;
-    f_min =  99999999;
-    f_max = -99999999;
+    f_min =  99999999.0f;
+    f_max = -99999999.0f;
     f_dev_sum = 0;
 
     lost_lost = 0;
@@ -1218,6 +1218,8 @@ void CL_FinishDownload(void)
 					Sys_remove(cls.downloadtempname);
 				}
 
+				// file lookups must see the new file before the models waiting for it load it
+				filesystemchanged = true;
 				CSQC_Client_ModelDownloadFinished(cls.downloadname);
 			}
 		} else {

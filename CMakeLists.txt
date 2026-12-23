@@ -114,12 +114,12 @@ else()
     endif()
     check_c_compiler_flag("-Wdiscarded-qualifiers" HAS_DISCARDED_QUALIFIERS)
     if(HAS_DISCARDED_QUALIFIERS)
-        add_compile_options("-Werror=discarded-qualifiers")
+        add_compile_options($<$<COMPILE_LANGUAGE:C>:-Werror=discarded-qualifiers>)
     endif()
     # Clang's name for -Wdiscarded-qualifiers
     check_c_compiler_flag("-Wincompatible-pointer-types-discards-qualifiers" HAS_INCOMPATIBLE_POINTER_TYPES_DISCARDS_QUALIFIERS)
     if(HAS_INCOMPATIBLE_POINTER_TYPES_DISCARDS_QUALIFIERS)
-        add_compile_options("-Werror=incompatible-pointer-types-discards-qualifiers")
+        add_compile_options($<$<COMPILE_LANGUAGE:C>:-Werror=incompatible-pointer-types-discards-qualifiers>)
     endif()
     check_c_compiler_flag("-Wmisleading-indentation" HAS_MISLEADING_INDENTATION)
     if(HAS_MISLEADING_INDENTATION)
@@ -127,7 +127,7 @@ else()
     endif()
     check_c_compiler_flag("-Wpointer-sign" HAS_POINTER_SIGN)
     if(HAS_POINTER_SIGN)
-        add_compile_options("-Werror=pointer-sign")
+        add_compile_options($<$<COMPILE_LANGUAGE:C>:-Werror=pointer-sign>)
     endif()
     check_c_compiler_flag("-Wunused-result" HAS_UNUSED_RESULT)
     if(HAS_UNUSED_RESULT)
@@ -280,6 +280,10 @@ if(ENABLE_DISCORD AND NOT EZQUAKE_SERVER_ONLY)
             ${DISCORD_DIR}/rpc_connection.cpp
             ${DISCORD_DIR}/serialization.cpp
     )
+    # Bundled RapidJSON intentionally relocates its values with memcpy. Keep
+    # GCC's warning visible without failing CI on this vendor implementation.
+    set_property(SOURCE ${DISCORD_DIR}/rpc_connection.cpp APPEND PROPERTY COMPILE_OPTIONS
+            $<$<CXX_COMPILER_ID:GNU>:-Wno-error=class-memaccess>)
     if(CMAKE_SYSTEM_NAME STREQUAL "Windows")
         list(APPEND discord ${DISCORD_DIR}/connection_win.cpp ${DISCORD_DIR}/discord_register_win.cpp)
     elseif(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
@@ -793,12 +797,14 @@ set(client_headers
         ${SOURCE_DIR}/sb_udp.h
         ${SOURCE_DIR}/EX_qtvlist.h
         ${SOURCE_DIR}/cdaudio.h
+        ${SOURCE_DIR}/cl_http.h
         ${SOURCE_DIR}/cl_slist.h
         ${SOURCE_DIR}/cl_view.h
         ${SOURCE_DIR}/client.h
         ${SOURCE_DIR}/config_manager.h
         ${SOURCE_DIR}/console.h
         ${SOURCE_DIR}/csqc_client.h
+        ${SOURCE_DIR}/csqc_vm.h
         ${SOURCE_DIR}/demo_controls.h
         ${SOURCE_DIR}/demo_extension_voice.h
         ${SOURCE_DIR}/document_rendering.h
@@ -830,6 +836,7 @@ set(client_headers
         ${SOURCE_DIR}/menu_multiplayer.h
         ${SOURCE_DIR}/menu_options.h
         ${SOURCE_DIR}/menu_proxy.h
+        ${SOURCE_DIR}/menuqc.h
         ${SOURCE_DIR}/movie.h
         ${SOURCE_DIR}/movie_avi.h
         ${SOURCE_DIR}/mvd_utils.h
@@ -887,6 +894,7 @@ set(client
         ${SOURCE_DIR}/cl_emoticons.c
         ${SOURCE_DIR}/cl_ents.c
         ${SOURCE_DIR}/cl_ezcsqc.c
+        ${SOURCE_DIR}/cl_http.c
         ${SOURCE_DIR}/cl_input.c
         ${SOURCE_DIR}/cl_mouseaccel.c
         ${SOURCE_DIR}/cl_main.c
@@ -946,6 +954,14 @@ set(client
         ${SOURCE_DIR}/menu_multiplayer.c
         ${SOURCE_DIR}/menu_options.c
         ${SOURCE_DIR}/menu_proxy.c
+        ${SOURCE_DIR}/menuqc.c
+        ${SOURCE_DIR}/menuqc_builtins.c
+        ${SOURCE_DIR}/menuqc_ents.c
+        ${SOURCE_DIR}/menuqc_files.c
+        ${SOURCE_DIR}/menuqc_json.c
+        ${SOURCE_DIR}/menuqc_scene.c
+        ${SOURCE_DIR}/menuqc_slist.c
+        ${SOURCE_DIR}/menuqc_web.c
         ${SOURCE_DIR}/movie.c
         ${SOURCE_DIR}/mvd_autotrack.c
         ${SOURCE_DIR}/mvd_utils.c

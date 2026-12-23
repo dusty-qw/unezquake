@@ -47,9 +47,11 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #include "cl_session.h"
 #include "config_manager.h"
 #include "sb_backend.h"
+#include "menuqc.h"
 #include "EX_qtvlist.h"
 #include "r_renderer.h"
 #include "central.h"
+#include "cl_http.h"
 #include <curl/curl.h>
 
 double		curtime;
@@ -412,13 +414,18 @@ void Host_Error (char *error, ...)
 	char string[1024];
 	static qbool inerror = false;
 
-	if (inerror)
-		Sys_Error ("Host_Error: recursively entered");
-	inerror = true;
-
 	va_start (argptr,error);
 	vsnprintf (string, sizeof(string), error, argptr);
 	va_end (argptr);
+
+	Mod_ResetCutOffLoad();
+
+	// An error inside a call of menu.dat fails the module, not the game.
+	MenuQC_HostErrorInCall(string);
+
+	if (inerror)
+		Sys_Error ("Host_Error: recursively entered");
+	inerror = true;
 
 	Com_Printf ("\n===========================\n");
 	Com_Printf ("Host_Error: %s\n",string);
@@ -489,6 +496,7 @@ void Host_Frame (double time)
 
 	CL_Frame (time);	// will also call SV_Frame
 
+	CL_HTTP_Frame();
 	Central_ProcessResponses();
 }
 
@@ -626,7 +634,10 @@ void Startup_Place(void)
 		}
 	}
 	else if (!strcmp (cl_onload.string, "menu")) {
-		Cbuf_AddText ("togglemenu\n");
+		// A module may already have opened its menu in m_init.
+		if (!MenuQC_Linked()) {
+			Cbuf_AddText ("togglemenu\n");
+		}
 	}
 	else if (!strcmp (cl_onload.string, "browser")) {
 		Cbuf_AddText ("menu_slist\n");

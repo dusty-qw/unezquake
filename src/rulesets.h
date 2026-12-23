@@ -48,6 +48,8 @@ typedef enum {
 	rs_smackdrive
 } ruleset_t;
 
+qbool Rulesets_ReloadPending(void);
+void Rulesets_ReloadCheck(void);
 const char* Rulesets_Ruleset(void);
 qbool Rulesets_AllowTimerefresh(void);
 float Rulesets_MaxFPS(void);

@@ -43,6 +43,7 @@ $Id: cl_screen.c,v 1.156 2007-10-29 00:56:47 qqshka Exp $
 #include "qtv.h"
 #include "demo_controls.h"
 #include "csqc_client.h"
+#include "menuqc.h"
 #include "r_trace.h"
 #include "r_lightmaps.h"
 #include "r_local.h"
@@ -637,9 +638,8 @@ static void SCR_DrawCursor(void)
 	}
 
 	// Always draw the cursor if fullscreen
-	if (IN_QuakeMouseCursorRequired()) {
-		Draw_PushLayer(draw_layer_top);
-
+	Draw_PushLayer(draw_layer_top);
+	if (IN_QuakeMouseCursorRequired() && !MenuQC_DrawCursor()) {
 		float x_coord = scr_pointer_state.x;
 		float y_coord = scr_pointer_state.y;
 
@@ -659,8 +659,8 @@ static void SCR_DrawCursor(void)
 			Draw_AlphaLineRGB(x_coord + (20 * scale), y_coord, x_coord, y_coord + (20 * scale), 10 * scale, c);
 		}
 
-		Draw_PopLayer();
 	}
+	Draw_PopLayer();
 
 	// remember the position for future
 	scr_pointer_state.x_old = scr_pointer_state.x;
@@ -756,6 +756,7 @@ static void SCR_DrawElements(void)
 {
 	extern qbool  sb_showscores,  sb_showteamscores;
 	extern cvar_t	scr_menudrawhud;
+	draw_layer_t saved_menu_layer;
 
 	if (scr_drawloading) 
 	{
@@ -854,9 +855,24 @@ static void SCR_DrawElements(void)
 		}
 
 		if (!SCR_TakingAutoScreenshot()) {
-			SCR_DrawConsole();
+			// QuakeC menus rely on submission order for text, panels and the console.
+			// Keep them together above HUD text when text postprocessing is disabled.
+			saved_menu_layer = Draw_GetLayer();
+			if (MenuQC_Available()) {
+				Draw_SetLayer(draw_layer_top);
+			}
+			// A console that has the keys is drawn over the menu module.
+			if (key_dest != key_console) {
+				SCR_DrawConsole();
+			}
 
+			MenuQC_Draw();
 			M_Draw();
+
+			if (key_dest == key_console) {
+				SCR_DrawConsole();
+			}
+			Draw_SetLayer(saved_menu_layer);
 		}
 
 		SCR_DrawCursor();
@@ -899,6 +915,9 @@ qbool SCR_UpdateScreenPrePlayerView (void)
 	scr_copyeverything = 0;
 
 	host_screenupdatecount++;  // For HUD.
+
+	// An error that unwinds out of a draw can leave the additive mode set.
+	Draw_SetAdditive(false);
 
 	// Check for vid changes.
 	if (oldfov != scr_fov.value) 
@@ -1101,6 +1120,9 @@ qbool SCR_UpdateScreen(void)
 	SCR_UpdateScreenPlayerView(UPDATESCREEN_POSTPROCESS);
 
 	SCR_UpdateScreenPostPlayerView();
+
+	// put off by m_draw
+	Rulesets_ReloadCheck();
 
 	return true;
 }

@@ -24,6 +24,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #include "cl_session.h"
 #include "input.h"
 #include "csqc_client.h"
+#include "menuqc.h"
 #include "keys.h"
 #include "movie.h"
 #include "cl_mouseaccel.h"
@@ -213,6 +214,7 @@ void IN_MouseMove (usercmd_t *cmd)
 		return;
 
 	CSQC_Client_AccumMouseDelta(mx, my); // for #344 getmousepos, in every mouse mode
+	MenuQC_MouseMove(mx, my);
 
 	//
 	// Do not move the player if we're in HUD editor or menu mode.
