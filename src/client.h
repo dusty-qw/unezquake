@@ -938,6 +938,7 @@ extern cvar_t cl_mvhudpos;
 extern cvar_t cl_mvhudvertical;
 extern cvar_t cl_mvhudflip;
 extern cvar_t cl_mvinset;
+extern cvar_t cl_mvsidebyside;
 extern cvar_t cl_mvinsetcrosshair;
 extern cvar_t cl_mvinsethud;
 
