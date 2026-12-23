@@ -2249,7 +2249,8 @@ static qbool CL_ReconcilePredictedSoundChannel(int channel)
 		return false;
 	}
 
-	if ((channel == 2 || channel == 4) && cl_predict_sound.integer && !cl_nopred.integer) {
+	if ((channel == 2 || channel == 4) && cl_predict_sound.integer && !cl_nopred.integer &&
+		!CSQC_Client_HandlesMovementSounds()) {
 		return true;
 	}
 
@@ -2381,14 +2382,24 @@ void CL_ParseStartSoundPacket(qbool extended)
 
 	local_sound = ent == cl.playernum + 1;
 
+	if (CL_Demo_SkipMessage(true))
+		return;
+
+	// The module must see server sounds before native echo suppression or
+	// channel batching, with the original server entity number.
+	if (sound_num && CSQC_Client_EventSound(ent, channel, cl.sound_name[sound_num],
+		volume / 255.0, attenuation, pos, 1.0f, 0.0f)) {
+		predicted_echo = true;
+	}
+
 #ifdef FTE_PEXT_CSQC
-	if (sound_num && (cls.fteprotocolextensions & FTE_PEXT_CSQC) && CL_EZCSQC_Event_Sound(ent, channel, sound_num, volume/255.0, attenuation, pos, 1, 0)) {
+	if (sound_num && !predicted_echo && (cls.fteprotocolextensions & FTE_PEXT_CSQC) && CL_EZCSQC_Event_Sound(ent, channel, sound_num, volume/255.0, attenuation, pos, 1, 0)) {
 		predicted_echo = true;
 	}
 #endif
 
 	// Suppress movement sounds already played by local prediction.
-	if (sound_num && !predicted_echo && local_sound)
+	if (sound_num && !predicted_echo && local_sound && !CSQC_Client_HandlesMovementSounds())
 	{
 		if (cl_predict_sound.integer && !cl_nopred.integer)
 		{
@@ -2402,7 +2413,7 @@ void CL_ParseStartSoundPacket(qbool extended)
 
 	if (predicted_echo) {
 		// A later authoritative sound on this channel confirms the prediction won the server-side ordering.
-		if (channel >= 0 && channel < QW_SOUND_CHANNEL_COUNT) {
+		if (local_sound && channel >= 0 && channel < QW_SOUND_CHANNEL_COUNT) {
 			cl_pending_local_sounds[channel].op = PENDING_LOCAL_SOUND_NONE;
 		}
 		return;
@@ -2418,9 +2429,6 @@ void CL_ParseStartSoundPacket(qbool extended)
 		    ent = cl.playernum + 1;
 		}
     }
-
-	if (CL_Demo_SkipMessage(true))
-		return;
 
 	if (CL_ReconcilePredictedSoundChannel(channel) && local_sound) {
 		pending = &cl_pending_local_sounds[channel];
@@ -2442,9 +2450,7 @@ void CL_ParseStartSoundPacket(qbool extended)
 		return;
 	}
 
-	if (!CSQC_Client_EventSound(ent, channel, cl.sound_name[sound_num], volume / 255.0, attenuation, pos, 1.0f, 0.0f)) {
-		S_StartSound(ent, channel, cl.sound_precache[sound_num], pos, volume / 255.0, attenuation);
-	}
+	S_StartSound(ent, channel, cl.sound_precache[sound_num], pos, volume / 255.0, attenuation);
 
 	if (ent == cl.playernum+1)
 		TP_CheckPickupSound (cl.sound_name[sound_num], pos);

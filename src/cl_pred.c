@@ -23,6 +23,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #include "qsound.h"
 #include "client.h"
 #include "ezcsqc.h"
+#include "csqc_client.h"
 
 cvar_t	cl_nopred	= {"cl_nopred", "0"};
 cvar_t	cl_nopred_weapon = { "cl_nopred_weapon", "0" };
@@ -662,6 +663,12 @@ static qbool CL_PlayPredictedMovementSound(prediction_event_sound_t *event)
 {
 	if (!CL_IsPredictedMovementSoundEvent(event)) {
 		return false;
+	}
+
+	// CSQC replays these events on its own entities. Playing PMove's copy as
+	// well produces two jump/landing sounds with different prediction timing.
+	if (CSQC_Client_HandlesMovementSounds()) {
+		return true;
 	}
 
 	if (event->frame_num == cl_last_predicted_movement_sound_frame &&

@@ -110,6 +110,7 @@ typedef struct csqc_client_state_s {
 	int global_self; // offset of the self global (or -1)
 	int global_other; // offset of the other global (or -1; think-loop)
 	int global_physics_mode; // offset of the physics_mode global (or -1)
+	int global_movement_sounds; // optional float csqc_movement_sounds: module owns movement audio
 	int field_entnum; // float word of the .entnum field in entvars (or -1)
 	// #347: standard physics field offsets (or -1).
 	int f_origin, f_velocity, f_angles, f_mins, f_maxs;
@@ -752,6 +753,13 @@ void CSQC_Client_CvarChanged(cvar_t *var)
 		}
 		CSQC_Client_AutocvarApply(&s_csqc.vm, &s_autocvars[i], var);
 	}
+}
+
+qbool CSQC_Client_HandlesMovementSounds(void)
+{
+	return s_csqc.loaded && s_csqc.inited && !s_csqc.errored &&
+		s_csqc.func_eventsound > 0 && s_csqc.global_movement_sounds >= 0 &&
+		s_csqc.vm.globals[s_csqc.global_movement_sounds] != 0;
 }
 
 qbool CSQC_Client_AllowModuleSound(const char *name)
@@ -3178,6 +3186,21 @@ static int CSQC_Client_FindGlobalVec(pr1vm_t *vm, const char *name)
 		if (s && s[0] && !strcmp(s, name)) {
 			int type = (int)vm->globaldefs[i].type & ~DEF_SAVEGLOBAL;
 			return (type == ev_vector) ? vm->globaldefs[i].ofs : -1;
+		}
+	}
+	return -1;
+}
+
+static int CSQC_Client_FindGlobalFloat(pr1vm_t *vm, const char *name)
+{
+	int i;
+
+	for (i = 0; i < vm->progs->numglobaldefs; i++) {
+		const ddef_t *def = &vm->globaldefs[i];
+		const char *s = CSQC_Client_GetString(vm, def->s_name);
+
+		if (s && !strcmp(s, name)) {
+			return (def->type & ~DEF_SAVEGLOBAL) == ev_float ? def->ofs : -1;
 		}
 	}
 	return -1;
@@ -5938,6 +5961,7 @@ static qbool CSQC_Client_Load(const char *path)
 	s_csqc.global_self = -1;
 	s_csqc.global_other = -1;
 	s_csqc.global_physics_mode = -1;
+	s_csqc.global_movement_sounds = -1;
 	s_csqc.field_entnum = -1;
 	s_csqc.f_origin = s_csqc.f_velocity = s_csqc.f_angles = s_csqc.f_mins = s_csqc.f_maxs = -1;
 	s_csqc.f_movetype = s_csqc.f_flags = s_csqc.f_gravity = s_csqc.f_pmove_flags = -1;
@@ -6089,6 +6113,7 @@ static qbool CSQC_Client_Load(const char *path)
 	// for physics_mode.
 	s_csqc.global_other = PR1VM_FindGlobal(vm, "other");
 	s_csqc.global_physics_mode = PR1VM_FindGlobal(vm, "physics_mode");
+	s_csqc.global_movement_sounds = CSQC_Client_FindGlobalFloat(vm, "csqc_movement_sounds");
 	s_csqc.field_entnum = CSQC_Client_FindField(vm, "entnum");
 	// #347: standard physics fields. Vector-written fields must be declared
 	// ev_vector (see CSQC_Client_FindFieldVec).
@@ -9034,6 +9059,7 @@ void CSQC_Client_Disconnect(void)
 	s_csqc.global_other = -1;
 	s_csqc.global_physics_mode = -1;
 	s_csqc.field_entnum = -1;
+	s_csqc.global_movement_sounds = -1;
 	s_csqc.f_origin = s_csqc.f_velocity = s_csqc.f_angles = s_csqc.f_mins = s_csqc.f_maxs = -1;
 	s_csqc.f_movetype = s_csqc.f_flags = s_csqc.f_gravity = s_csqc.f_pmove_flags = -1;
 	s_csqc.f_modelindex = s_csqc.f_skin = -1;
