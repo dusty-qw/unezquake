@@ -281,9 +281,17 @@ if(ENABLE_DISCORD AND NOT EZQUAKE_SERVER_ONLY)
             ${DISCORD_DIR}/serialization.cpp
     )
     # Bundled RapidJSON intentionally relocates its values with memcpy. Keep
-    # GCC's warning visible without failing CI on this vendor implementation.
+    # the warnings visible without failing CI on this vendor implementation.
     set_property(SOURCE ${DISCORD_DIR}/rpc_connection.cpp APPEND PROPERTY COMPILE_OPTIONS
             $<$<CXX_COMPILER_ID:GNU>:-Wno-error=class-memaccess>)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "^(Clang|AppleClang)$" AND NOT MSVC)
+        include(CheckCXXCompilerFlag)
+        check_cxx_compiler_flag("-Werror=nontrivial-memcall" HAS_NONTRIVIAL_MEMCALL)
+        if(HAS_NONTRIVIAL_MEMCALL)
+            set_property(SOURCE ${DISCORD_DIR}/rpc_connection.cpp APPEND PROPERTY COMPILE_OPTIONS
+                    -Wno-error=nontrivial-memcall)
+        endif()
+    endif()
     if(CMAKE_SYSTEM_NAME STREQUAL "Windows")
         list(APPEND discord ${DISCORD_DIR}/connection_win.cpp ${DISCORD_DIR}/discord_register_win.cpp)
     elseif(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
