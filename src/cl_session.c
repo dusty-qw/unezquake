@@ -652,7 +652,7 @@ void CL_SessionsWait(void)
 	for (i = 0; i < CL_MAX_SESSIONS; ++i)
 		if (workers[i].pid > 0)
 			processes[count++] = workers[i].pid;
-	Session_WinWait(processes, count, Session_InputEnabled() && (input_count || input_reset) ? 1 : 50);
+	Session_WinWait(session_window, processes, count, Session_InputEnabled() && (input_count || input_reset) ? 1 : 50);
 #else
 	struct pollfd descriptors[CL_MAX_SESSIONS + 1];
 	int i, count = 0;
