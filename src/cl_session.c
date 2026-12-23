@@ -229,15 +229,11 @@ static void Session_DisableNativeInput(void);
 #endif
 static char pending_caption[SESSION_NOTICE_LENGTH];
 static qbool caption_pending;
-#define SESSION_INPUT_BATCH 8
+#define SESSION_INPUT_BATCH 32
+#define SESSION_INPUT_TEXT 512
 #define SESSION_INPUT_QUEUE 1024
 /* SDL3 text events contain process-local pointers. Own queued strings and send
  * their bytes in ordered fragments, including the terminating NUL. */
-typedef struct {
-	SDL_Event event;
-	unsigned int text_length, text_offset;
-	char text[512];
-} session_input_event_t;
 typedef struct {
 	SDL_Event event;
 	char *text;
@@ -248,9 +244,13 @@ typedef struct {
 	unsigned int generation, count;
 	qbool focused, minimized, reset;
 	unsigned int modifiers;
-	session_input_event_t events[SESSION_INPUT_BATCH];
+	unsigned int text_length, text_offset;
+	/* A text packet has one event followed by up to SESSION_INPUT_TEXT bytes
+	 * in the unused event slots. Motion/key packets carry only SDL events. */
+	SDL_Event events[SESSION_INPUT_BATCH];
 } session_input_message_t;
 typedef char session_input_packet_fits[(sizeof(session_input_message_t) <= sizeof(session_message_t)) ? 1 : -1];
+typedef char session_input_text_fits[(sizeof(SDL_Event) + SESSION_INPUT_TEXT <= sizeof(((session_input_message_t *)0)->events)) ? 1 : -1];
 static session_queued_event_t input_queue[SESSION_INPUT_QUEUE];
 static unsigned int input_head, input_count, input_generation;
 static unsigned int input_text_offset;
@@ -508,29 +508,34 @@ static void Session_FlushInput(void)
 		memset(&packet, 0, sizeof(packet));
 		packet.type = SESSION_INPUT;
 		packet.generation = input_generation;
-		unsigned int consumed = 0, text_offset = input_text_offset;
+		unsigned int consumed = 0, text_offset = input_text_offset, text_bytes = 0;
 		while (consumed < input_count && packet.count < SESSION_INPUT_BATCH) {
 			session_queued_event_t *queued = &input_queue[(input_head + consumed) % SESSION_INPUT_QUEUE];
-			session_input_event_t *wire = &packet.events[packet.count++];
-			wire->event = queued->event;
+			/* Keep text separate so mouse and key events don't pay for its
+			 * payload, and events around a fragmented string stay ordered. */
+			if (queued->text && packet.count)
+				break;
+			packet.events[packet.count++] = queued->event;
 			if (queued->text) {
 				unsigned int length = strlen(queued->text) + 1;
-				unsigned int bytes = min(length - text_offset, sizeof(wire->text));
-				wire->text_length = length;
-				wire->text_offset = text_offset;
-				memcpy(wire->text, queued->text + text_offset, bytes);
-				text_offset += bytes;
+				text_bytes = min(length - text_offset, SESSION_INPUT_TEXT);
+				packet.text_length = length;
+				packet.text_offset = text_offset;
+				memcpy(&packet.events[1], queued->text + text_offset, text_bytes);
+				text_offset += text_bytes;
 				if (text_offset < length)
-					continue;
+					break;
 			}
 			++consumed;
 			text_offset = 0;
+			if (queued->text)
+				break;
 		}
 		packet.focused = CL_SessionWindowIsFocused();
 		packet.minimized = CL_SessionWindowIsMinimized();
 		packet.reset = input_reset;
 		packet.modifiers = VID_InputModifiers();
-		int size = offsetof(session_input_message_t, events) + packet.count * sizeof(packet.events[0]);
+		int size = offsetof(session_input_message_t, events) + packet.count * sizeof(packet.events[0]) + text_bytes;
 #ifdef _WIN32
 		qbool sent = Session_WinSend(workers[selected_slot - 1].fd, &packet, size);
 #else
@@ -572,14 +577,29 @@ void CL_SessionInputSettings(const session_input_settings_t *settings)
 static void Session_ReceiveInput(const session_message_t *message, int bytes)
 {
 	session_input_message_t packet;
-	unsigned int i;
+	unsigned int i, expected_size, text_bytes = 0;
 	if (bytes < offsetof(session_input_message_t, events) || bytes > sizeof(packet))
 		return;
 	memset(&packet, 0, sizeof(packet));
 	memcpy(&packet, message, bytes);
 	if (!CL_SessionIsActive() || video_detached || packet.generation != input_generation ||
-		packet.count > SESSION_INPUT_BATCH ||
-		bytes != offsetof(session_input_message_t, events) + packet.count * sizeof(packet.events[0]))
+		packet.count > SESSION_INPUT_BATCH)
+		return;
+	expected_size = offsetof(session_input_message_t, events) + packet.count * sizeof(packet.events[0]);
+	if (packet.text_length) {
+		if (packet.count != 1 || packet.text_offset >= packet.text_length ||
+			(packet.events[0].type != SDL_EVENT_TEXT_INPUT && packet.events[0].type != SDL_EVENT_TEXT_EDITING))
+			return;
+		text_bytes = min(packet.text_length - packet.text_offset, SESSION_INPUT_TEXT);
+		expected_size += text_bytes;
+	} else {
+		if (packet.text_offset)
+			return;
+		for (i = 0; i < packet.count; ++i)
+			if (packet.events[i].type == SDL_EVENT_TEXT_INPUT || packet.events[i].type == SDL_EVENT_TEXT_EDITING)
+				return;
+	}
+	if (bytes != expected_size)
 		return;
 	worker_window_focused = packet.focused;
 	worker_window_minimized = packet.minimized;
@@ -591,23 +611,19 @@ static void Session_ReceiveInput(const session_message_t *message, int bytes)
 	}
 	if (packet.focused && !packet.minimized) {
 		for (i = 0; i < packet.count; ++i) {
-			const session_input_event_t *wire = &packet.events[i];
-			SDL_Event event = wire->event;
+			SDL_Event event = packet.events[i];
 			if (event.type == SDL_EVENT_TEXT_INPUT || event.type == SDL_EVENT_TEXT_EDITING) {
-				if (!wire->text_length || wire->text_offset >= wire->text_length)
-					continue;
-				if (!wire->text_offset) {
+				if (!packet.text_offset) {
 					Q_free(received_text);
-					received_text = Q_malloc(wire->text_length);
-					received_text_length = wire->text_length;
+					received_text = Q_malloc(packet.text_length);
+					received_text_length = packet.text_length;
 					received_text_count = 0;
 				}
-				if (!received_text || received_text_length != wire->text_length ||
-					received_text_count != wire->text_offset)
+				if (!received_text || received_text_length != packet.text_length ||
+					received_text_count != packet.text_offset)
 					continue;
-				unsigned int bytes = min(wire->text_length - wire->text_offset, sizeof(wire->text));
-				memcpy(received_text + received_text_count, wire->text, bytes);
-				received_text_count += bytes;
+				memcpy(received_text + received_text_count, &packet.events[1], text_bytes);
+				received_text_count += text_bytes;
 				if (received_text_count < received_text_length)
 					continue;
 				received_text[received_text_length - 1] = '\0';
