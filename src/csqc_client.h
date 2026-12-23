@@ -354,6 +354,10 @@ qbool CSQC_Client_ParseDamage(float save, float take, const vec3_t source);
 // play the sound). self = the arena entity by entnum, or world.
 qbool CSQC_Client_EventSound(int entnum, int channel, const char *name, float vol,
 	float atten, const vec3_t pos, float pitchmod, float flags);
+// An active CSQC scene uses CSQC/server movement audio, matching upstream.
+// Do not also inject native PMove feedback or suppress the server's sounds.
+// No scene (including an unloaded/failed module) retains native prediction.
+qbool CSQC_Client_HandlesMovementSounds(void);
 
 // Network forced-angles callback. true if the module returned != 0 (the engine does
 // not apply its own angle).

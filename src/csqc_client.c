@@ -754,6 +754,15 @@ void CSQC_Client_CvarChanged(cvar_t *var)
 	}
 }
 
+qbool CSQC_Client_HandlesMovementSounds(void)
+{
+	// Upstream CSQC has no native predicted movement audio. Keep that behavior
+	// while a module owns the scene: it may predict sounds itself, otherwise
+	// the server supplies them. HUD-only modules without a scene leave native
+	// prediction in control. No module-specific global or cvar is required.
+	return CSQC_Client_SceneActive();
+}
+
 qbool CSQC_Client_AllowModuleSound(const char *name)
 {
 	int i;
