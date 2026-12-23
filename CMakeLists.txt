@@ -1153,7 +1153,8 @@ target_compile_definitions(unezquake PRIVATE
         $<$<BOOL:${DEBUG_MEMORY_ALLOCATIONS}>:DEBUG_MEMORY_ALLOCATIONS>
         $<$<OR:$<CONFIG:Debug>,$<CONFIG:RelWithDebInfo>>:WITH_RENDERING_TRACE>
 
-        $<$<PLATFORM_ID:Darwin>:GL_SILENCE_DEPRECATION>
+        # Match the empty definition in ImGui's OpenGL2 backend.
+        $<$<PLATFORM_ID:Darwin>:GL_SILENCE_DEPRECATION=>
 
         $<$<BOOL:${RENDERER_MODERN_OPENGL}>:RENDERER_OPTION_MODERN_OPENGL>
         $<$<BOOL:${RENDERER_CLASSIC_OPENGL}>:RENDERER_OPTION_CLASSIC_OPENGL>
