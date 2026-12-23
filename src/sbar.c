@@ -2840,7 +2840,7 @@ int CL_LoginImageBot(void)
 // Used by the chat emoticons to reuse the scoreboard flags
 int CL_LoginImageCount(void)
 {
-	return login_image_data.image_count;
+	return (int)login_image_data.image_count;
 }
 
 const char *CL_LoginImageName(int index)

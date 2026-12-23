@@ -1570,13 +1570,21 @@ void FormatSize(char *buf, size_t size, int bytes)
 void FormatTime(char *buf, size_t size, int unix_time)
 {
 	time_t t = (time_t)unix_time;
-	struct tm *tm = localtime(&t);
+	struct tm tm;
 
-	if (!tm || unix_time <= 0) {
+	if (unix_time <= 0) {
 		snprintf(buf, size, "-");
 		return;
 	}
-	strftime(buf, size, "%Y-%m-%d %H:%M", tm);
+#ifdef _WIN32
+	if (localtime_s(&tm, &t) != 0) {
+#else
+	if (!localtime_r(&t, &tm)) {
+#endif
+		snprintf(buf, size, "-");
+		return;
+	}
+	strftime(buf, size, "%Y-%m-%d %H:%M", &tm);
 }
 
 void DrawDemos()
@@ -2293,7 +2301,7 @@ void NewsBadge(NewsTag tag)
 void DrawNewsCard()
 {
 	ImGuiIO &io = ImGui::GetIO();
-	float width = S(news_expanded ? 460 : 320), pad = S(18);
+	float width = S(news_expanded ? 460.0f : 320.0f), pad = S(18);
 	float top = TopBarHeight() + S(22);
 	int count = news_expanded ? IM_ARRAYSIZE(NEWS_ITEMS) : NEWS_HIGHLIGHTS;
 
@@ -2330,7 +2338,7 @@ void DrawNewsCard()
 		ImGui::Spacing();
 
 		if (ImGui::BeginTable("##newsitems", 2, ImGuiTableFlags_None)) {
-			ImGui::TableSetupColumn("tag", ImGuiTableColumnFlags_WidthFixed, S(news_expanded ? 70 : 44));
+			ImGui::TableSetupColumn("tag", ImGuiTableColumnFlags_WidthFixed, S(news_expanded ? 70.0f : 44.0f));
 			ImGui::TableSetupColumn("text", ImGuiTableColumnFlags_WidthStretch);
 			for (int i = 0; i < count; i++) {
 				ImGui::TableNextRow(ImGuiTableRowFlags_None, S(24));
