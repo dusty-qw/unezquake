@@ -35,6 +35,6 @@ void Session_WinDestroyWindow(SDL_Window *window);
 void Session_WinSwapBuffers(void);
 void Session_WinGeometry(SDL_Window *window, int width, int height);
 void Session_WinSetActive(SDL_Window *window, qbool active);
-void Session_WinWait(const intptr_t *processes, int count, unsigned int timeout);
+void Session_WinWait(SDL_Window *window, const intptr_t *processes, int count, unsigned int timeout);
 
 #endif

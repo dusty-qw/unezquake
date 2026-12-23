@@ -479,15 +479,25 @@ void Session_WinSwapBuffers(void)
 		Sys_Error("Cannot present session frame (Windows error %lu)", (unsigned long)GetLastError());
 }
 
-void Session_WinWait(const intptr_t *processes, int count, unsigned int timeout)
+void Session_WinWait(SDL_Window *window, const intptr_t *processes, int count, unsigned int timeout)
 {
 	HANDLE handles[CL_MAX_SESSIONS + 1];
 	int i;
 	handles[0] = coordinator_wake;
 	for (i = 0; i < count; ++i)
 		handles[i + 1] = (HANDLE)processes[i];
-	/* Wake for native input, worker messages, or process exits. The timeout is
-	 * only for maintenance deadlines; it never delays arriving input. */
+	if (window && SDL_GetWindowRelativeMouseMode(window)) {
+		/* SDL3 receives Windows raw mouse input on a separate thread. Its SDL
+		 * events cannot wake this thread's native message wait. SDL's own wait
+		 * arms the wakeup for those events; NULL leaves them queued for the
+		 * next coordinator frame. Bound the wait for worker IPC/process exits,
+		 * whose handles SDL does not monitor. */
+		if (MsgWaitForMultipleObjectsEx(count + 1, handles, 0, QS_ALLINPUT, MWMO_INPUTAVAILABLE) == WAIT_TIMEOUT)
+			SDL_WaitEventTimeout(NULL, min(timeout, 1u));
+		return;
+	}
+	/* Without relative input, native messages, worker messages and process
+	 * exits can all wake this wait directly. */
 	MsgWaitForMultipleObjectsEx(count + 1, handles, timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
 }
 
