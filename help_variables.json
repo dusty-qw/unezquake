@@ -1243,12 +1243,6 @@
         }
       ]
     },
-    "cl_debug_weapon_view": {
-      "default": "0",
-      "desc": "Views the client-side weapon debugging messages, if stored in .mvd.",
-      "group-id": "0",
-      "type": "boolean"
-    },
     "cl_delay_input": {
       "default": "0",
       "desc": "Delays mouse input (look position and button presses) by the specified number of milliseconds.\nUseful for simulating input lag.",
@@ -2346,12 +2340,6 @@
       "default": "1",
       "desc": "If set, enable support for FTE's entity scale protocol extension.\nAllows the server to scale models.",
       "group-id": "21",
-      "type": "boolean"
-    },
-    "cl_pext_serversideweapon": {
-      "default": "0",
-      "desc": "When 1, requests the MVD PEXT1 server-side weapon selection extension during connect; if the server does not support it, weapon scripts fall back to client-side execution.",
-      "group-id": "0",
       "type": "boolean"
     },
     "cl_pext_warndemos": {

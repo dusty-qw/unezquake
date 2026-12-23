@@ -93,7 +93,6 @@ void CL_QWURL_ProcessChallenge(const char *parameters);
 void Inlay_Update(void);
 
 // cl_input.c
-void onchange_pext_serversideweapon(cvar_t* var, char* value, qbool* cancel);
 void onchange_hud_performance_average(cvar_t* var, char* value, qbool* cancel);
 
 #ifdef MVD_PEXT1_HIDDEN_MESSAGES
@@ -132,9 +131,6 @@ cvar_t  cl_download_csprogs = { "cl_download_csprogs", "1", CVAR_ARCHIVE | CVAR_
 #endif
 cvar_t  cl_pext_warndemos = { "cl_pext_warndemos", "1", CVAR_NOTFROMSERVER }; // if set, user will be warned when saving demos that are not backwards compatible
 cvar_t  cl_pext_lagteleport = { "cl_pext_lagteleport", "1", CVAR_NOTFROMSERVER }; // server-side adjustment of yaw angle through teleports
-#ifdef MVD_PEXT1_SERVERSIDEWEAPON
-cvar_t  cl_pext_serversideweapon = { "cl_pext_serversideweapon", "0", CVAR_NOTFROMSERVER, onchange_pext_serversideweapon }; // server-side weapon selection
-#endif
 #ifdef FTE_PEXT_CSQC
 cvar_t  cl_pext_ezcsqc = { "cl_pext_ezcsqc", "1" }; // native CSQC/EZCSQC weapon and projectile prediction
 cvar_t  cl_ezcsqc_debug = { "cl_ezcsqc_debug", "0" }; // print native CSQC/EZCSQC parser diagnostics
@@ -309,9 +305,6 @@ cvar_t cl_debug_antilag_ghost   = { "cl_debug_antilag_ghost", "0" };
 cvar_t cl_debug_antilag_self    = { "cl_debug_antilag_self", "0" };
 cvar_t cl_debug_antilag_lines   = { "cl_debug_antilag_lines", "0" };
 cvar_t cl_debug_antilag_send    = { "cl_debug_antilag_send", "0" };
-
-// weapon-switching debugging
-cvar_t cl_debug_weapon_view     = { "cl_debug_weapon_view", "0" };
 
 /// persistent client state
 clientPersistent_t	cls;
@@ -609,12 +602,6 @@ unsigned int CL_SupportedMVDExtensions1(void)
 #ifdef MVD_PEXT1_HIGHLAGTELEPORT
 	if (cl_pext_lagteleport.integer & 1) {
 		extensions_supported |= MVD_PEXT1_HIGHLAGTELEPORT;
-	}
-#endif
-
-#ifdef MVD_PEXT1_SERVERSIDEWEAPON
-	if (cl_pext_serversideweapon.integer) {
-		extensions_supported |= MVD_PEXT1_SERVERSIDEWEAPON;
 	}
 #endif
 
@@ -2199,9 +2186,6 @@ static void CL_InitLocal(void)
 #ifdef MVD_PEXT1_HIGHLAGTELEPORT
 	Cvar_Register(&cl_pext_lagteleport);
 #endif
-#ifdef MVD_PEXT1_SERVERSIDEWEAPON
-	Cvar_Register(&cl_pext_serversideweapon);
-#endif
 #ifdef FTE_PEXT_CSQC
 	Cvar_Register(&cl_pext_ezcsqc);
 	Cvar_Register(&cl_ezcsqc_debug);
@@ -2259,9 +2243,6 @@ static void CL_InitLocal(void)
 	Cvar_Register(&cl_debug_antilag_self);
 	Cvar_Register(&cl_debug_antilag_lines);
 	Cvar_Register(&cl_debug_antilag_send);
-
-	// debugging weapons
-	Cvar_Register(&cl_debug_weapon_view);
 
 	snprintf(st, sizeof(st), "ezQuake %i", REVISION);
 
