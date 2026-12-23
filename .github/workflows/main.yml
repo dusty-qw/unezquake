@@ -29,7 +29,7 @@ jobs:
             container: null
           - product: unezQuake
             platform: macOS-arm64
-            os: macos-latest
+            os: macos-26-intel
             configurePreset: macos-arm64
             buildPreset: macos-arm64-release
             artifact: unezQuake.zip
@@ -37,7 +37,7 @@ jobs:
             container: null
           - product: unezQuake
             platform: macOS-x64
-            os: macos-latest
+            os: macos-26-intel
             configurePreset: macos-x64
             buildPreset: macos-x64-release
             artifact: unezQuake.zip
@@ -134,7 +134,7 @@ jobs:
 
     - name: Prepare macOS environment
       run: brew install -q ${{ join(matrix.packages, ' ') }}
-      if: matrix.os == 'macos-latest'
+      if: runner.os == 'macOS'
 
     - name: Check out code
       uses: actions/checkout@v7
@@ -223,7 +223,7 @@ jobs:
       run: |
         zip -r -9 unezQuake.zip unezQuake.app
       working-directory: build-${{ matrix.configurePreset }}/Release
-      if: matrix.product == 'unezQuake' && matrix.os == 'macos-latest'
+      if: matrix.product == 'unezQuake' && runner.os == 'macOS'
 
     - name: Preserve server executable bit
       if: matrix.product == 'ezquakesv' && runner.os != 'Windows'
@@ -288,7 +288,7 @@ jobs:
     needs: build
 
     name: "unezQuake-macOS-universal"
-    runs-on: macos-latest
+    runs-on: macos-26-intel
 
     steps:
     - name: Check out code
