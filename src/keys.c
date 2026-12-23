@@ -2182,6 +2182,8 @@ qbool Key_IsFunctionKey(int key)
 
 // Will tell if the key should be currently translated into a command bound to it
 // or send it to some client module.
+int MenuUI_ViewerPassesKeys(void);
+
 static qbool Key_ConsoleKey(int key)
 {
 	// This makes it possible to type chars under tilde key into the console.
@@ -2192,6 +2194,11 @@ static qbool Key_ConsoleKey(int key)
 	qbool con_keypad_key = cl_keypad.integer && key >= KP_HOME && key <= KP_ENTER;
 
 	if (key_dest == key_menu && Menu_ExecuteKey(key))
+		return false;
+
+	// demo viewer: keyboard keys keep their game binds (mouse stays with the menu)
+	if (key_dest == key_menu && m_state == m_imgui && MenuUI_ViewerPassesKeys() && !con_toggle &&
+		!(key >= K_MOUSE1 && key <= K_MOUSE8) && key != K_MWHEELUP && key != K_MWHEELDOWN)
 		return false;
 
 	if ((key_dest == key_console || key_dest == key_message) && !con_key && !con_keypad_key)

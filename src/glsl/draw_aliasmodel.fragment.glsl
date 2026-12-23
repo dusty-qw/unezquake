@@ -39,7 +39,8 @@ bool texture_coord_is_on_legs() {
 void main()
 {
 	if((fsFlags & AMF_PLAYERMODEL) != 0) {
-		if(outline_use_player_color != 0) {
+		// bit 1: gl_outline_use_player_color; bit 2: demo viewer open (vivid x-ray, below)
+		if((outline_use_player_color & 1) != 0) {
 			if((fsFlags & AMF_VWEPMODEL) != 0) { // vwep model is top color
 				frag_colour = vec4(plrtopcolor.rgb, 1.0f);
 			} else {
@@ -56,6 +57,15 @@ void main()
 		}
 	} else {
 		frag_colour = vec4(outline_color, 1.0f);
+	}
+
+	if (mode == EZQ_ALIAS_MODE_OUTLINES_SPEC && (fsFlags & AMF_PLAYERMODEL) != 0 && (outline_use_player_color & 2) != 0) {
+		// through walls: one vivid team colour for the whole body (shirt colour),
+		// full brightness and pushed saturation, so teams are easy to tell apart
+		vec3 c = plrtopcolor.rgb;
+		c /= max(max(c.r, c.g), max(c.b, 0.001));
+		c = clamp(mix(vec3(dot(c, vec3(0.299, 0.587, 0.114))), c, 1.8), 0.0, 1.0);
+		frag_colour = vec4(c, 1.0f);
 	}
 
 	if (mode != EZQ_ALIAS_MODE_OUTLINES && mode != EZQ_ALIAS_MODE_OUTLINES_SPEC) {

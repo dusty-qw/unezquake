@@ -2828,6 +2828,10 @@ void CL_ProcessServerInfo (void)
 	{
 		cl.gametime = 0;
 		cl.gamestarttime = Sys_DoubleTime();
+		{
+			extern void DemoViewer_MatchStart(void);
+			DemoViewer_MatchStart();
+		}
 
 		Inlay_GameStart();
 
@@ -4176,6 +4180,10 @@ void CL_SetStat (int stat, int value)
 		old_value = cl.players[cls.lastto].stats[stat];
 
 		cl.players[cls.lastto].stats[stat] = value;
+		{
+			extern void DemoViewer_StatChange(int slot, int stat, int old_value, int value);
+			DemoViewer_StatChange(cls.lastto, stat, old_value, value);   // item pickups
+		}
 
 		// If we're not tracking the active player,
 		// then don't update sbar and such.

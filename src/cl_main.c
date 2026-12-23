@@ -2689,6 +2689,8 @@ void CL_LinkEntities (void)
 	}
 }
 
+extern int MenuUI_BroadcastActive(void);
+
 void CL_SoundFrame (void)
 {
 	DemoExtension_UpdateFrame();
@@ -3060,10 +3062,14 @@ void CL_Frame(double time)
 				CL_SpawnWarn_UpdateWarning();
 
 				SCR_CalcRefdef();
+				{
+					extern void DemoViewer_RecordView(void);
+					DemoViewer_RecordView();   // where each split view is, for the broadcast HUD
+				}
 
 				SCR_UpdateScreenPlayerView((draw_next_view ? 0 : UPDATESCREEN_POSTPROCESS) | (two_pass_rendering ? UPDATESCREEN_3D_ONLY : 0));
 
-				if (!two_pass_rendering) {
+				if (!two_pass_rendering && !MenuUI_BroadcastActive()) {
 					SCR_DrawMultiviewIndividualElements();
 				}
 				else {
@@ -3089,7 +3095,9 @@ void CL_Frame(double time)
 					SCR_RestoreAutoID();
 
 					SCR_UpdateScreenPlayerView(UPDATESCREEN_2D_ONLY);
-					SCR_DrawMultiviewIndividualElements();
+					if (!MenuUI_BroadcastActive()) {
+						SCR_DrawMultiviewIndividualElements();   // broadcast mode draws its own tags
+					}
 
 					// Multiview: advance to next player
 					CL_MultiviewFrameFinish();

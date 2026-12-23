@@ -1054,7 +1054,8 @@ static void SCR_DrawNewHudElements(void)
 
 void SCR_UpdateScreenHudOnly(void)
 {
-	if (r_drawhud.integer) {
+	extern int MenuUI_BroadcastActive(void);
+	if (r_drawhud.integer && !MenuUI_BroadcastActive()) {   // broadcast mode draws its own HUD
 		R_TraceEnterNamedRegion("HUD");
 		if (scr_newHud.value != 1) {
 			SCR_DrawNewHudElements();

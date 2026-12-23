@@ -1024,6 +1024,7 @@ source_group(TREE ${IMGUI_DIR} PREFIX "Source Files/imgui" FILES ${imgui})
 list(APPEND client
         ${SOURCE_DIR}/menu_imgui.cpp
         ${SOURCE_DIR}/menu_ui_bridge.c
+        ${SOURCE_DIR}/demo_viewer.c
         ${SOURCE_DIR}/menu_ui_bridge.h
         ${SOURCE_DIR}/menu_scene.c
         ${SOURCE_DIR}/menu_scene.h

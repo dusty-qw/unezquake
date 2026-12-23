@@ -75,6 +75,23 @@ unsigned int MUI_MapPreviewTexture(const char *map, int *width, int *height);
 void MUI_FlushTextures(void);
 // GL texture name of textures/menu/logo, 0 if there is none
 unsigned int MUI_LogoTexture(int *width, int *height);
+int MUI_Viewer_StepKill(int dir, const char *filter);
+void MUI_Viewer_OpenOnStart(void);
+void MUI_PlainText(char *dst, const char *src, size_t size);   // strips Quake chars and &cRGB / &r
+int MUI_Viewer_Teams(char *team_a, char *team_b, size_t size);   // 1 if the demo has two teams
+void MUI_Viewer_SplitTeams(int mode);
+// camera director: the players of the last split; index 0..n-1 = that one full screen, -1 = all
+int MUI_Viewer_DirectorSlots(int out[4]);
+int MUI_Viewer_CameraSlot(int number);
+void MUI_Viewer_AutoTouch(void);      // manual camera use: auto director waits
+int MUI_Viewer_AutoState(void);       // 0 off, 1 waiting, 2 directing
+void MUI_Viewer_AutoSet(int on);      // -1 toggles
+void MUI_Viewer_TrackSingle(int slot);   // 1-4 team A, 5-8 team B; -1 if none
+// split screen views as screen fractions: x, y, w, h and the player slot; returns the count
+int MUI_Viewer_Views(float rects[4][4], int slots[4]);
+void MUI_Viewer_Camera(int index);   // split screen: 1 first team, 2 second team, 3 two of each   // open the viewer once the next demo is playing
+float MUI_Viewer_CvarValue(const char *name);
+unsigned int MUI_WeaponIcon(const char *shortname, int weapon_index, float uv[4], int *width, int *height);
 
 //
 // server browser
@@ -147,6 +164,130 @@ const char *MUI_Demos_Root(void);
 // lists demos and directories of <root>/<subdir>, returns the number of entries
 int MUI_Demos_List(const char *subdir, mui_file_t *out, int max);
 void MUI_Demos_Play(const char *subdir, const char *name);
+int MUI_Demos_ListPath(const char *path, mui_file_t *out, int max);   // absolute folder
+void MUI_Demos_PlayPath(const char *file);                               // absolute file
+const char *MUI_Demos_Home(void);
+const char *MUI_Demos_Drives(void);                                       // "CDE" on Windows, "" elsewhere
+
+//
+// demo viewer (demo_viewer.c)
+//
+
+typedef enum {
+	MUI_KILL_FRAG,             // killer and victim
+	MUI_KILL_TEAMKILL,         // killer and victim
+	MUI_KILL_SUICIDE,          // victim only
+	MUI_KILL_DEATH             // victim only, killed by the world
+} mui_kill_type_t;
+
+typedef struct mui_viewer_kill_s {
+	double time;               // seconds from the start of the demo
+	int type;                  // mui_kill_type_t
+	int killer_slot, victim_slot; // -1 if none
+	int killer_color, victim_color; // palette indexes (top colors)
+	char killer[32];
+	char victim[32];
+	char weapon[32];
+	int powerups;               // killer had: 1 quad, 2 pent (bit flags)
+	int weapon_index;           // fragfile weapon class, -1 if none
+} mui_viewer_kill_t;
+
+#define MUI_POWERUP_QUAD 1
+#define MUI_POWERUP_PENT 2
+#define MUI_POWERUP_RING 4
+
+typedef struct mui_viewer_player_s {
+	int slot;
+	char name[32];
+	char team[16];
+	int frags;
+	int top_color, bottom_color;
+	mui_bool visible;          // position updated in the last packet
+	mui_bool alive;
+	float x, y, z, yaw;
+	int powerups;              // MUI_POWERUP_* flags right now (MVD only)
+	int health, armor;         // MVD only
+	int armor_type;            // 0 none, 1 green, 2 yellow, 3 red
+	mui_bool has_rl, has_lg;
+	int items;                 // IT_* bits (MVD only)
+	int active_weapon;         // IT_* bit of the weapon in hand
+	int ammo, shells, nails, rockets, cells;
+} mui_viewer_player_t;
+
+// One heatmap sample: where an alive player was at a demo time.
+typedef struct mui_viewer_sample_s {
+	float time;
+	float x, y, z;
+	unsigned char slot;
+} mui_viewer_sample_t;
+
+const mui_viewer_sample_t *MUI_Viewer_Samples(int *count);   // in demo time order per player
+
+// Item pickups seen in the MVD stats of each player.
+typedef enum {
+	MUI_ITEM_QUAD,
+	MUI_ITEM_PENT,
+	MUI_ITEM_RING,
+	MUI_ITEM_RA,
+	MUI_ITEM_YA,
+	MUI_ITEM_MEGA,
+	MUI_ITEM_COUNT
+} mui_item_type_t;
+
+typedef struct mui_viewer_item_s {
+	double time;               // demo seconds
+	int type;                  // mui_item_type_t
+	int slot;
+	int color;                 // palette index (top color)
+	char player[32];
+} mui_viewer_item_t;
+
+const mui_viewer_item_t *MUI_Viewer_Items(int *count);
+
+typedef struct mui_viewer_status_s {
+	mui_bool active;           // a demo the viewer can handle is playing
+	mui_bool live;             // QTV stream or server observe: no timeline, broadcast mode only
+	mui_bool observe;          // spectating a server: no split screen, partial player info
+	mui_bool mvd;
+	mui_bool paused, seeking;
+	mui_bool scanning, scanned;
+	float scan_progress;       // 0..1
+	double time, length;       // seconds
+	float speed;
+	int tracked;               // player slot being watched
+	int kill_count;
+	double match_start;        // demo seconds where the match clock starts (after countdown), -1 unknown
+	char map[64];
+	char demo[128];
+} mui_viewer_status_t;
+
+// Floors of the world model seen from above. Polygon i uses poly_verts[i] points of xy
+// (x, y pairs) starting at point poly_first[i]. Pointers stay valid until revision changes.
+typedef struct mui_viewer_map_s {
+	unsigned int revision;
+	int poly_count;
+	const int *poly_first;
+	const int *poly_verts;
+	const float *poly_z;       // average height of each polygon
+	const float *xy;
+	float mins[3], maxs[3];
+	// walls for the 3D view: wall i uses wall_verts[i] points of xyz from wall_first[i]
+	int wall_count;
+	const int *wall_first;
+	const int *wall_verts;
+	const float *wall_xyz;
+	const float *wall_normal;  // 3 floats per wall (outward facing)
+} mui_viewer_map_t;
+
+void MUI_Viewer_Status(mui_viewer_status_t *out);
+const mui_viewer_kill_t *MUI_Viewer_Kills(int *count);
+int MUI_Viewer_Players(mui_viewer_player_t *out, int max_players);
+const mui_viewer_map_t *MUI_Viewer_Map(void);
+void MUI_Viewer_Seek(double seconds);
+void MUI_Viewer_Track(int slot);
+void MUI_Viewer_SetSpeed(float speed);
+void MUI_Viewer_TogglePause(void);
+void MUI_Viewer_Scan(void);    // seek through the demo once to collect every kill
 
 // directories of the classic menu's "Import config" and "Load script"
 const char *MUI_ConfigsDir(void);
@@ -240,7 +381,8 @@ enum {
 	MUI_PAGE_SERVERS,
 	MUI_PAGE_DEMOS,
 	MUI_PAGE_SETTINGS,
-	MUI_PAGE_QUIT
+	MUI_PAGE_QUIT,
+	MUI_PAGE_VIEWER            // demo viewer, drawn over the demo being played
 };
 
 typedef struct {
@@ -258,6 +400,9 @@ mui_bool MenuUI_ProcessEvent(const void *sdl_event);
 // draws the menu (if open) on top of the finished frame
 void MenuUI_Render(void);
 void MenuUI_SetPage(int page);
+int MenuUI_CurrentPage(void);
+int MenuUI_ViewerPassesKeys(void);
+int MenuUI_BroadcastActive(void);
 
 #ifdef __cplusplus
 }

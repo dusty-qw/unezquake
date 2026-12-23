@@ -1636,3 +1636,15 @@ void VX_TrackerPickupText(const char* line)
 
 	VX_TrackerAddSimpleText(line, color_white);
 }
+
+// First killfeed image of a weapon class (telefrag, axe, discharge...), NULL if none.
+mpic_t *VX_TrackerWeaponPic(int weapon)
+{
+	mpic_t *pic;
+
+	if (weapon < 0 || weapon >= MAX_WEAPON_CLASSES || weapon_images[weapon] <= 0) {
+		return NULL;
+	}
+	pic = &char_textures[PRIVATE_USE_TRACKERIMAGES_CHARSET].glyphs[weapon * MAX_IMAGES_PER_WEAPON];
+	return R_TextureReferenceIsValid(pic->texnum) ? pic : NULL;
+}

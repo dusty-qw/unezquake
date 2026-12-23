@@ -652,6 +652,14 @@ void SCR_DrawMVStatusView (mv_viewrect_t *view, int style, int position, qbool f
 
 void SCR_SetMVStatusTwoViewRect (mv_viewrect_t *view)
 {
+	if (cl_mvsidebyside.integer) {
+		// view 2 left, view 1 right
+		view->x = CURRVIEW == 2 ? 0 : vid.width / 2;
+		view->y = 0;
+		view->width = vid.width / 2;
+		view->height = vid.height;
+		return;
+	}
 	if (CURRVIEW == 2) {
 		// Top.
 		view->x = 0;
@@ -1639,6 +1647,12 @@ qbool CL_MultiviewGetCrosshairCoordinates(qbool use_screen_coords, float* cross_
 
 					*half_size = true;
 				}
+			}
+			else if (cl_mvsidebyside.integer) {
+				// view 2 left, view 1 right
+				x = min_x + width * (CL_MultiviewCurrentView() == 2 ? 0.25f : 0.75f);
+				y = min_y + height / 2;
+				*half_size = true;
 			}
 			else {
 				if (CL_MultiviewCurrentView() == 1)
