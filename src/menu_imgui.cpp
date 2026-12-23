@@ -2234,7 +2234,9 @@ void DrawQuit()
 	}
 	ImGui::SameLine();
 	if (ImGui::Button("Cancel", ImVec2(bw, S(38))) || ImGui::IsKeyPressed(ImGuiKey_N, false)) {
-		SetPage(MUI_PAGE_HOME);
+		if (!MUI_ReturnToExternalMenu()) {
+			SetPage(MUI_PAGE_HOME);
+		}
 	}
 	ImGui::End();
 }
@@ -2415,6 +2417,9 @@ void HandleBack()
 		return;
 	}
 
+	if (MUI_ReturnToExternalMenu()) {
+		return;
+	}
 	if (current_page != MUI_PAGE_HOME) {
 		SetPage(MUI_PAGE_HOME);
 	}

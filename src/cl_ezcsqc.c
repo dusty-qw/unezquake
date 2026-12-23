@@ -1869,7 +1869,7 @@ static void WeaponPred_WAttack(usercmd_t *u, player_state_t *ps, ezcsqc_weapon_s
 			float r;
 
 			// KTX picks between axe frame groups deterministically from client_time.
-			r = fabs((((int)(ws->client_time * 931.75) << 11) + ((int)(ws->client_time) >> 6)) % 1000) / 1000.0f;
+			r = abs((((int)(ws->client_time * 931.75) << 11) + ((int)(ws->client_time) >> 6)) % 1000) / 1000.0f;
 			WeaponPred_StartFrame(u, ps, ws, wep, ((r >= 0.25f && r < 0.5f) || r >= 0.75f) ? 5 : 1);
 		}
 		else {

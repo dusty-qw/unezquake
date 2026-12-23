@@ -4839,6 +4839,22 @@
       "group-id": "5",
       "type": "integer"
     },
+    "forceqmenu": {
+      "default": "1",
+      "desc": "Keeps menu.dat from loading. Enabled by default in unezQuake, so its built-in menus stay in use. Set to 0 and run menu_restart to use an installed menu.dat; set to 1 and run menu_restart to return. menu_classic selects ImGui or classic built-in menus and their fallback.",
+      "group-id": "17",
+      "type": "boolean",
+      "values": [
+        {
+          "description": "menu.dat from the game directory is loaded",
+          "name": "false"
+        },
+        {
+          "description": "the built-in menu selected by menu_classic is used",
+          "name": "true"
+        }
+      ]
+    },
     "fov": {
       "default": "90",
       "desc": "This variable defines your field of vision, which determines how close your vision field is to the objects.",
@@ -15679,6 +15695,22 @@
         },
         {
           "description": "Enable",
+          "name": "true"
+        }
+      ]
+    },
+    "pr_enable_uriget": {
+      "default": "1",
+      "desc": "Lets menu.dat make HTTP and HTTPS requests with uri_get and uri_post.",
+      "group-id": "17",
+      "type": "boolean",
+      "values": [
+        {
+          "description": "every request is refused",
+          "name": "false"
+        },
+        {
+          "description": "menu.dat can make requests",
           "name": "true"
         }
       ]

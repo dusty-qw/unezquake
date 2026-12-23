@@ -88,6 +88,7 @@ qbool			VFS_COPYPROTECTED(struct vfsfile_s *vf);
 vfsfile_t *FS_OpenVFS(const char *filename, char *mode,relativeto_t relativeto);
 qbool FS_FormatOSPath(char *out, size_t size, const char *format, ...);
 vfsfile_t *FS_OpenGameConfig(const char *path, const char **search_path);
+vfsfile_t *FS_OpenInstalledGameFile(const char *path, const char **search_path, qbool *refused);
 
 // TCP VFS file
 vfsfile_t *FS_OpenTCP(char *name);
@@ -206,6 +207,7 @@ extern cvar_t mod_loadmappackages;
 void FS_MapPackage_Mount(const char *bspname);
 qbool FS_MapPackage_Unmount(void);
 qbool FS_FileInMapPackage(const char *filename);
+qbool FS_MapPackage_IsHandle(const void *handle);
 #endif
 
 #endif // __FS_H__

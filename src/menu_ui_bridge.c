@@ -21,6 +21,7 @@ See the GNU General Public License for more details.
 #include "sbar.h"
 #include "keys.h"
 #include "menu.h"
+#include "menuqc.h"
 #include "menu_options.h"
 #include "settings.h"
 #include "settings_page.h"
@@ -134,7 +135,18 @@ void MUI_PlaySound(const char *sample)
 
 void MUI_CloseMenu(void)
 {
+	MenuQC_Close(true);
 	M_LeaveMenus();
+}
+
+mui_bool MUI_ReturnToExternalMenu(void)
+{
+	if (!MenuQC_Linked()) {
+		return false;
+	}
+	M_LeaveMenus();
+	MenuQC_SyncKeyDest();
+	return true;
 }
 
 void MUI_ToggleConsole(void)
@@ -325,7 +337,7 @@ void MUI_FlushTextures(void)
 // The client thread owns the view. Copy its rows before issuing another backend command.
 static const sb_browser_view_t *MUI_Browser_View(void)
 {
-	const sb_browser_view_t *view = SB_BackendUpdateView();
+	const sb_browser_view_t *view = SB_BackendUpdateMenu();
 	netadr_t added;
 	uint64_t ping_id;
 	size_t i;
@@ -340,7 +352,7 @@ static const sb_browser_view_t *MUI_Browser_View(void)
 			}
 		}
 		SB_BackendRefreshRowStatus(&added);
-		view = SB_BackendUpdateView();
+		view = SB_BackendUpdateMenu();
 	}
 	return view;
 }
@@ -1147,14 +1159,16 @@ void M_ImGui_Frame(void)
 
 	// a classic menu was entered directly (before video was up, or by code that doesn't know better)
 	if (key_dest == key_menu && (page = M_ImGui_PageForState(m_state)) >= 0) {
-		m_state = m_imgui;
-		MenuUI_SetPage(page);
+		M_ImGui_Open(page);
 	}
 
 	// A server was reached or a demo/QTV stream started (from the menus, the command line,
 	// the console, a qw:// url...): get out of the way. Failed attempts leave the menu as it was.
 	started = (cls.state >= ca_connected && last_state < ca_connected) || (cls.demoplayback && !last_demoplayback);
 	if (started && m_state == m_imgui) {
+		// A fallback page can be open over MenuQC. Close both so the module
+		// cannot take the keys back after the built-in page leaves.
+		MenuQC_Close(true);
 		if (key_dest == key_menu) {
 			M_LeaveMenus();
 		}
@@ -1171,7 +1185,7 @@ void M_ImGui_Frame(void)
 	last_demoplayback = cls.demoplayback;
 
 	// While disconnected, the menu is the home screen: closing the console brings it back.
-	if (offline && m_state == m_none && key_dest == key_game) {
+	if (offline && !MenuQC_Available() && m_state == m_none && key_dest == key_game) {
 		M_ImGui_Open(MUI_PAGE_HOME);
 	}
 

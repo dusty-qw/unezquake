@@ -27,6 +27,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #include "Ctrl.h"
 #include "Ctrl_EditBox.h"
 #include "menu.h"
+#include "menuqc.h"
 #include "gl_model.h"
 #include "menu_browser_common.h"
 #include "menu_browser_servers.h"
@@ -850,7 +851,7 @@ static void Browser_DrawCardSources(int x, int y, int columns, size_t cursor)
 		const sb_browser_source_t *source = &browser_view->sources[i];
 		qbool present = SB_BackendSourceContains(source->id, &server_card.address);
 		qbool selected = source->id == server_card.source;
-		int row_y = y + drawn_card.source_count * 8;
+		int row_y = y + Browser_RowOffset(drawn_card.source_count);
 
 		drawn_card.sources[drawn_card.source_count++] = source->id;
 		if (selected) {
@@ -1129,7 +1130,7 @@ static void Browser_DrawCardPlayers(int x, int y, int columns, int hovered_colum
 		const sb_card_player_row_t *row = &server_card.player_rows[i];
 		const sb_card_score_t *score = row->score;
 		const sb_player_t *player = &roster->players[score->player];
-		int row_y = y + 8 + (i - server_card.first) * 8;
+		int row_y = y + 8 + Browser_RowOffset(i - server_card.first);
 		const char *frags = "spec";
 		int ping = (int)min(999, score->ping < 0 ? -(int64_t)score->ping : (int64_t)score->ping);
 
@@ -1149,7 +1150,7 @@ static void Browser_DrawCardPlayers(int x, int y, int columns, int hovered_colum
 			                      drawn_card.frag_width, frags, columns - name_column, player->name), false);
 	}
 	if (score_rows) {
-		int score_y = y + (1 + drawn_card.visible) * LETTERHEIGHT;
+		int score_y = y + LETTERHEIGHT + Browser_RowOffset(drawn_card.visible);
 
 		Browser_DrawTeamScoreLine(x, score_y, team_scores, &score_lines[0]);
 		if (score_rows == 2)
@@ -1218,7 +1219,7 @@ static void Browser_DrawCardInfo(int x, int y, int columns)
 	for (i = server_card.first; i < drawn_card.count && i - server_card.first < drawn_card.visible; ++i) {
 		const char *name = i >= fixed ? rules->keys[i - fixed] : i ? "direct ping" : "route";
 		const char *value = i >= fixed ? name + strlen(name) + 1 : i ? direct : summary;
-		int row_y = y + (i - server_card.first) * 8;
+		int row_y = y + Browser_RowOffset(i - server_card.first);
 
 		UI_Print(x, row_y, va("%.*s", key_columns - 1, name), false);
 		UI_Print(x + key_columns * 8, row_y, va("%.*s", columns - key_columns, value), false);
@@ -1587,7 +1588,8 @@ static void Servers_Draw(int x, int y, int w, int h, CTab_t *tab, CTabPage_t *pa
 		Servers_UpdateOrder();
 	count = browser_view->count ? server_order.count : 0;
 	if (!server_card.open) {
-		sb_status_t phase = browser_view->status;
+		// An open page is about to start its first poll.
+		sb_status_t phase = browser_view->status == SB_NOT_STARTED ? SB_POLLING : browser_view->status;
 		const char *label = status[phase];
 
 		if (phase == SB_IDLE || phase == SB_COMPLETE || phase == SB_POLLING) {
@@ -1639,8 +1641,10 @@ static void Browser_JoinServer(netadr_t address, qbool observe, qbool direct, co
 		Cbuf_AddText(va("spectator %d\nconnectbr %s\n", observe, NET_AdrToString(address)));
 	else
 		Cbuf_AddText(va("%s %s\n", observe ? "observe" : "join", NET_AdrToString(address)));
-	if (sb_autohide.value && (sb_autohide.value > 1 || strcmp(gamedir, "qizmo")))
+	if (sb_autohide.value && (sb_autohide.value > 1 || strcmp(gamedir, "qizmo"))) {
+		MenuQC_Close(true);
 		M_LeaveMenus();
+	}
 }
 
 static void Browser_ShareServer(netadr_t address, const char *name, int key)
@@ -2384,7 +2388,7 @@ static qbool Browser_RowMouseEvent(const mouse_state_t *ms, sb_click_kind_t kind
 		browser_click.row = drawn_rows.items[row];
 		browser_click.left = 0;
 		browser_click.right = drawn_rows.width;
-		browser_click.y = drawn_rows.top + row * 8;
+		browser_click.y = drawn_rows.top + Browser_RowOffset(row);
 		return true;
 	}
 	if (ms->button_up != 1 || !captured ||

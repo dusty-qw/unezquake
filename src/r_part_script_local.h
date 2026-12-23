@@ -29,9 +29,9 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 typedef float pscript_vec2_t[2];
 typedef float pscript_vec4_t[4];
 
-#define frandom() (rand() * (1.0f / RAND_MAX))
-#define crandom() (rand() * (2.0f / RAND_MAX) - 1.0f)
-#define hrandom() (rand() * (1.0f / RAND_MAX) - 0.5f)
+#define frandom() (rand() * (1.0f / (float)RAND_MAX))
+#define crandom() (rand() * (2.0f / (float)RAND_MAX) - 1.0f)
+#define hrandom() (rand() * (1.0f / (float)RAND_MAX) - 0.5f)
 // -1 to 1 in 32767 steps whatever RAND_MAX is; used by orgwrand/velwrand.
 #define crand() (rand() % 32767 / 16383.5f - 1)
 

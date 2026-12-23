@@ -41,6 +41,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #include "Ctrl.h"
 #include "Ctrl_Tab.h"
 #include "menu.h"
+#include "menuqc.h"
 #include "keys.h"
 
 #include "hash.h"
@@ -136,6 +137,7 @@ static void M_Demo_Playlist_stop_f (void)
 
 static void Demo_Playlist_Start (int i)
 {
+	MenuQC_Close(true);
 	key_dest = key_game;
 	m_state = m_none;
 	demo_playlist_current_played = i;
@@ -601,11 +603,13 @@ int CT_Demo_Browser_Key(int key, wchar unichar, CTab_t *tab, CTabPage_t *page)
 			}
 			else if (keydown[K_SHIFT])
 			{
+				MenuQC_Close(true);
 				M_LeaveMenus();
 				Cbuf_AddText (va("timedemo \"%s\"\n", FL_GetCurrentPath(&demo_filelist)));
 			}
 			else
 			{
+				MenuQC_Close(true);
 				M_LeaveMenus();
 				Cbuf_AddText(va("playdemo \"%s\"\n", FL_GetCurrentPath(&demo_filelist)));
 				processed = true;

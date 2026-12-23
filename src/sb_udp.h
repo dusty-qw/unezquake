@@ -23,10 +23,10 @@ typedef struct {
 typedef struct {
 	int userid;
 	qbool spectator;
+	int frags, minutes, ping, top, bottom; // As sent. A spectator's ping is usually negative.
 	char name[64];
-	// Keep scoreboard details for the ImGui browser as well as player searches.
-	int frags, ping, minutes, top, bottom;
 	char team[21];
+	char skin[28];
 } sb_player_t;
 
 typedef struct {

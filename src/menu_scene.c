@@ -28,6 +28,7 @@ See the GNU General Public License for more details.
 #include "cmodel.h"
 #include "vfs.h"
 #include "menu.h"
+#include "menuqc.h"
 #include "menu_scene.h"
 
 #define SCENE_MAX_SHOTS       64
@@ -445,14 +446,14 @@ void MenuScene_Invalidate(void)
 
 static qbool MenuScene_ShouldLoad(void)
 {
-	return menu_background.integer && !M_ClassicMenus() && host_initialized && cls.state == ca_disconnected
+	return menu_background.integer && !M_ClassicMenus() && !MenuQC_Available() && host_initialized && cls.state == ca_disconnected
 		&& !cls.demoplayback && !com_serveractive && !scene.failed;
 }
 
 void MenuScene_Frame(void)
 {
 	if (scene.loaded) {
-		if (!menu_background.integer || cls.state != ca_disconnected || cl.worldmodel != scene.world) {
+		if (!menu_background.integer || MenuQC_Available() || cls.state != ca_disconnected || cl.worldmodel != scene.world) {
 			MenuScene_Invalidate();
 		}
 		return;
@@ -475,7 +476,7 @@ qbool MenuScene_HasWorld(void)
 
 qbool MenuScene_Active(void)
 {
-	return scene.loaded && cls.state == ca_disconnected && cl.worldmodel && cl.worldmodel == scene.world;
+	return scene.loaded && !MenuQC_Available() && cls.state == ca_disconnected && cl.worldmodel && cl.worldmodel == scene.world;
 }
 
 static float MenuScene_SmoothStep(float t)

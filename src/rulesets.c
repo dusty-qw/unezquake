@@ -706,3 +706,13 @@ qbool Ruleset_IsLocalSinglePlayerGame(void)
 	return com_serveractive && cls.state == ca_active && !cl.deathmatch && maxclients.integer == 1;
 }
 #endif
+
+// unezQuake uses a fixed ruleset; menu.dat cannot trigger a ruleset asset reload.
+qbool Rulesets_ReloadPending(void)
+{
+	return false;
+}
+
+void Rulesets_ReloadCheck(void)
+{
+}

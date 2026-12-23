@@ -2137,7 +2137,7 @@ static void SV_WritePlayersToClient (client_t *client, client_frame_t *frame, by
 
 					short wep_data = (short)ent->v->weapon;
 					if (wep_data < ent->v->weapon)
-						wep_data = 32768;
+						wep_data = -32768; // 0x8000 on the wire
 					MSG_WriteShort(msg, wep_data);
 
 					MSG_WriteFloat(msg, EdictFieldFloat(ent, fofs_client_time));
