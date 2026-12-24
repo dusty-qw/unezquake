@@ -991,6 +991,7 @@ void SCR_UpdateScreenPlayerView(int flags)
 					renderer.PreRenderView();
 					R_RenderView();
 				}
+				V_RestorePlayer();
 			}
 			else {
 				R_RenderView();
