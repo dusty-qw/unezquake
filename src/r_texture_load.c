@@ -28,6 +28,9 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #include "r_trace.h"
 #include "vfs.h"
 
+// Room for the source of a texture
+#define TEXTURE_SOURCE_SIZE (2 * sizeof(fs_location_t) + 64)
+
 static void R_LoadTextureData(gltexture_t* glt, int width, int height, byte *data, int mode, int bpp);
 
 // 
@@ -43,20 +46,74 @@ static qbool r_texture_support_non_power_of_two;
 #define Block24BitTextures (COM_CheckParm(cmdline_param_client_no24bittextures) || gl_no24bit.integer)
 #define ForceTextureReload (COM_CheckParm(cmdline_param_client_forcetexturereload))
 
-static qbool CheckTextureLoaded(gltexture_t* current_texture)
+// Formats what a texture made of the image file at location depends on, besides
+// the settings that scale it. luma is NULL unless a luma image was merged into
+// the texture. False when that can't be told.
+static qbool R_TextureSource(const fs_location_t *location, const fs_location_t *luma, int mode, char *source, size_t size)
 {
-	if (!ForceTextureReload) {
-		if (current_texture && current_texture->pathname && !strcmp(fs_netpath, current_texture->pathname)) {
-			int textureWidth, textureHeight;
+	extern cvar_t gl_wicked_luma_level, gl_lerpimages;
+	extern float vid_gamma;
+	float gamma = R_OldGammaBehaviour() ? vid_gamma : 1;
+	int luma_level = (luma || ((mode & (TEX_FULLBRIGHT | TEX_LUMA)) == (TEX_FULLBRIGHT | TEX_LUMA))) ? gl_wicked_luma_level.integer : 0;
+	int length;
 
-			R_TextureUtil_ImageDimensionsToTexture(current_texture->image_width, current_texture->image_height, &textureWidth, &textureHeight, current_texture->texmode);
-
-			if (current_texture->texture_width == textureWidth && current_texture->texture_height == textureHeight) {
-				return true;
-			}
-		}
+	if (!location->id[0] || (luma && !luma->id[0])) {
+		return false;
 	}
-	return false;
+	if (luma) {
+		length = snprintf(source, size, "%x %.9g %d %d %s\n%s", mode & ~TEX_COMPLAIN, gamma, !!gl_lerpimages.value, luma_level, location->id, luma->id);
+	}
+	else {
+		length = snprintf(source, size, "%x %.9g %d %d %s", mode & ~TEX_COMPLAIN, gamma, !!gl_lerpimages.value, luma_level, location->id);
+	}
+	return length >= 0 && (size_t)length < size;
+}
+
+// The texture that loading the image at location again would give, or an invalid
+// reference when it has to be loaded.
+texture_ref R_FindLoadedImage(const char *identifier, const fs_location_t *location, const fs_location_t *luma, int matchwidth, int matchheight, int mode)
+{
+	char source[TEXTURE_SOURCE_SIZE];
+	gltexture_t *glt = R_FindTexture(identifier);
+	int width, height;
+
+	if (ForceTextureReload || !glt || !glt->source || !R_TextureReferenceIsValid(glt->reference)) {
+		return invalid_texture_reference;
+	}
+	// R_TextureAllocateSlot drops the flag depending on lightmode
+	if (mode & TEX_BRIGHTEN) {
+		return invalid_texture_reference;
+	}
+	if (glt->type != texture_type_2d || glt->bpp != 4) {
+		return invalid_texture_reference;
+	}
+	if ((matchwidth && matchwidth != glt->image_width) || (matchheight && matchheight != glt->image_height)) {
+		return invalid_texture_reference;
+	}
+	if (!R_TextureSource(location, luma, mode, source, sizeof(source)) || strcmp(source, glt->source)) {
+		return invalid_texture_reference;
+	}
+	R_TextureUtil_ImageDimensionsToTexture(glt->image_width, glt->image_height, &width, &height, mode);
+	if (width != glt->texture_width || height != glt->texture_height) {
+		return invalid_texture_reference;
+	}
+	return glt->reference;
+}
+
+// Remembers what R_LoadTexturePixels just loaded the texture from, for R_FindLoadedImage.
+void R_SetTextureSource(texture_ref texture, const fs_location_t *location, const fs_location_t *luma, int mode)
+{
+	char source[TEXTURE_SOURCE_SIZE];
+	gltexture_t *glt;
+
+	if (!R_TextureReferenceIsValid(texture)) {
+		return;
+	}
+	glt = &gltextures[texture.index];
+	Q_free(glt->source);
+	if (R_TextureSource(location, luma, mode, source, sizeof(source))) {
+		glt->source = Q_strdup(source);
+	}
 }
 
 texture_ref R_LoadTextureImage(const char *filename, const char *identifier, int matchwidth, int matchheight, int mode)
@@ -65,6 +122,7 @@ texture_ref R_LoadTextureImage(const char *filename, const char *identifier, int
 	byte *data;
 	int image_width = -1, image_height = -1;
 	gltexture_t *gltexture;
+	fs_location_t location;
 
 	R_TraceAPI("R_LoadTextureImage(filename=%s, identifier=%s, matchwidth=%d, matchheight=%d, mode=%d)", filename, identifier, matchwidth, matchheight, mode);
 	if (Block24BitTextures) {
@@ -76,10 +134,13 @@ texture_ref R_LoadTextureImage(const char *filename, const char *identifier, int
 	}
 
 	gltexture = R_FindTexture(identifier);
-	if (CheckTextureLoaded(gltexture)) {
-		return gltexture->reference;
+	if (gltexture && gltexture->source && R_LocateImage(filename, mode, &location)) {
+		reference = R_FindLoadedImage(identifier, &location, NULL, matchwidth, matchheight, mode);
+		if (R_TextureReferenceIsValid(reference)) {
+			return reference;
+		}
 	}
-	if (!(data = R_LoadImagePixels(filename, matchwidth, matchheight, mode, &image_width, &image_height))) {
+	if (!(data = R_LoadLocatedImagePixels(filename, matchwidth, matchheight, mode, &image_width, &image_height, &location))) {
 		if (gltexture) {
 			reference = gltexture->reference;
 			R_DeleteTexture(&reference);
@@ -88,7 +149,8 @@ texture_ref R_LoadTextureImage(const char *filename, const char *identifier, int
 	}
 	else {
 		reference = R_LoadTexturePixels(data, identifier, image_width, image_height, mode);
-		Q_free(data);	// Data was Q_malloc'ed by R_LoadImagePixels.
+		R_SetTextureSource(reference, &location, NULL, mode);
+		Q_free(data);	// Data was Q_malloc'ed by R_LoadLocatedImagePixels.
 	}
 
 	return reference;
@@ -337,24 +399,32 @@ qbool R_IsImageExtension(const char *extension)
 	return false;
 }
 
-static byte *R_LoadLinkedImage(const char *basename, int matchwidth, int matchheight, int mode, int *real_width, int *real_height, qbool *in_gamedir)
-{
-	char name[MAX_QPATH], link[128];
+// An image file opened for one of the decoders
+typedef struct image_file_s {
 	vfsfile_t *file;
-	byte *data;
+	const image_load_format_t *format;
+	char name[MAX_QPATH];
+	fs_location_t location;
+	qbool in_gamedir;
+} image_file_t;
+
+static qbool R_OpenLinkedImage(const char *basename, int mode, image_file_t *image)
+{
+	char link[128];
+	vfsfile_t *file;
 	const char *extension;
 	qbool has_target, local_link = false, local_target = false;
 	size_t i, length;
 
-	snprintf(name, sizeof(name), "%s.link", basename);
-	file = FS_OpenGameOverride(name, in_gamedir ? &local_link : NULL);
+	snprintf(image->name, sizeof(image->name), "%s.link", basename);
+	file = FS_OpenGameOverride(image->name, &local_link);
 	if (!file) {
-		return NULL;
+		return false;
 	}
 	has_target = VFS_GETS(file, link, sizeof(link)) != NULL;
 	VFS_CLOSE(file);
 	if (!has_target) {
-		return NULL;
+		return false;
 	}
 
 	// VFS_GETS consumes LF and leaves the CR from a CRLF line ending.
@@ -369,78 +439,95 @@ static byte *R_LoadLinkedImage(const char *basename, int matchwidth, int matchhe
 		if ((mode & format->filter_mask) || strcasecmp(extension, format->extension)) {
 			continue;
 		}
-		if (snprintf(name, sizeof(name), "textures/%s", link) >= (int)sizeof(name)) {
-			return NULL;
+		if (snprintf(image->name, sizeof(image->name), "textures/%s", link) >= (int)sizeof(image->name)) {
+			return false;
 		}
-		file = FS_OpenGameOverride(name, in_gamedir ? &local_target : NULL);
-		// The decoder closes the target on success and on failure.
-		data = file ? format->function(file, name, matchwidth, matchheight, real_width, real_height) : NULL;
-		if (data && in_gamedir) {
-			// A mod's link is an explicit replacement, even if its target is shared.
-			*in_gamedir = local_link || local_target;
-		}
-		return data;
+		image->file = FS_OpenGameOverrideLocated(image->name, &local_target, &image->location);
+		// A mod's link is an explicit replacement, even if its target is shared.
+		image->in_gamedir = local_link || local_target;
+		image->format = format;
+		return image->file != NULL;
 	}
-	return NULL;
+	return false;
 }
 
-// Share format and loose-file precedence with the mod-replacement check.
-static vfsfile_t *R_OpenImage(const char *basename, int mode, char *name, size_t name_size, const image_load_format_t **best, qbool *in_gamedir)
+// Opens the image in the first format it is found in, or the first
+// that is not copy protected if there is one.
+static qbool R_OpenPlainImage(const char *basename, int mode, image_file_t *image)
 {
-	vfsfile_t *f = NULL;
 	size_t i;
 
-	*best = NULL;
+	image->file = NULL;
 	for (i = 0; i < sizeof(image_load_formats) / sizeof(image_load_formats[0]); ++i) {
 		const image_load_format_t *format = &image_load_formats[i];
-		vfsfile_t *file = NULL;
-		qbool local_file = false;
+		char name[MAX_QPATH];
+		fs_location_t location;
+		qbool in_gamedir;
+		vfsfile_t *file;
 
 		if (mode & format->filter_mask) {
 			continue;
 		}
 
-		snprintf(name, name_size, "%s.%s", basename, format->extension);
-		if ((file = FS_OpenGameOverride(name, in_gamedir ? &local_file : NULL))) {
-			if (f == NULL || (f->copyprotected && !file->copyprotected)) {
-				if (f) {
-					VFS_CLOSE(f);
-				}
-				f = file;
-				*best = format;
-				if (in_gamedir) {
-					*in_gamedir = local_file;
-				}
-			}
-			else {
-				VFS_CLOSE(file);
-			}
+		snprintf(name, sizeof(name), "%s.%s", basename, format->extension);
+		if (!(file = FS_OpenGameOverrideLocated(name, &in_gamedir, &location))) {
+			continue;
 		}
+		if (image->file && !(image->file->copyprotected && !file->copyprotected)) {
+			VFS_CLOSE(file);
+			continue;
+		}
+		if (image->file) {
+			VFS_CLOSE(image->file);
+		}
+		image->file = file;
+		image->format = format;
+		image->location = location;
+		image->in_gamedir = in_gamedir;
+		strlcpy(image->name, name, sizeof(image->name));
 	}
-	if (*best) {
-		snprintf(name, name_size, "%s.%s", basename, (*best)->extension);
-	}
-	return f;
+	return image->file != NULL;
 }
 
-byte* R_LoadImagePixels(const char *filename, int matchwidth, int matchheight, int mode, int *real_width, int *real_height)
+// The decoder closes the file on success and on failure.
+static byte *R_DecodeImage(image_file_t *image, int matchwidth, int matchheight, int *real_width, int *real_height)
 {
-	char basename[MAX_QPATH], name[MAX_QPATH];
-	byte *data;
-	vfsfile_t *f;
-	const image_load_format_t *best;
+	return image->format->function(image->file, image->name, matchwidth, matchheight, real_width, real_height);
+}
+
+// Finds the image file that R_LoadImagePixels tries first.
+qbool R_LocateImage(const char *filename, int mode, fs_location_t *location)
+{
+	char basename[MAX_QPATH];
+	image_file_t image;
 
 	R_ImageBasename(filename, basename, sizeof(basename));
-	data = R_LoadLinkedImage(basename, matchwidth, matchheight, mode, real_width, real_height, NULL);
-	if (data) {
-		return data;
+	if (!R_OpenLinkedImage(basename, mode, &image) && !R_OpenPlainImage(basename, mode, &image)) {
+		return false;
 	}
+	VFS_CLOSE(image.file);
+	*location = image.location;
+	return true;
+}
 
-	f = R_OpenImage(basename, mode, name, sizeof(name), &best, NULL);
-	if (best && f) {
-		if ((data = best->function(f, name, matchwidth, matchheight, real_width, real_height))) {
-			return data;
-		}
+// As R_LoadImagePixels, and also gives the location of the file that was decoded.
+byte *R_LoadLocatedImagePixels(const char *filename, int matchwidth, int matchheight, int mode, int *real_width, int *real_height, fs_location_t *location)
+{
+	char basename[MAX_QPATH];
+	image_file_t image;
+	byte *data = NULL;
+
+	R_ImageBasename(filename, basename, sizeof(basename));
+
+	if (R_OpenLinkedImage(basename, mode, &image)) {
+		data = R_DecodeImage(&image, matchwidth, matchheight, real_width, real_height);
+	}
+	if (!data && R_OpenPlainImage(basename, mode, &image)) {
+		data = R_DecodeImage(&image, matchwidth, matchheight, real_width, real_height);
+	}
+	if (data) {
+		*location = image.location;
+		return data;
 	}
 
 	if (mode & TEX_COMPLAIN) {
@@ -452,28 +539,35 @@ byte* R_LoadImagePixels(const char *filename, int matchwidth, int matchheight, i
 	return NULL;
 }
 
+byte* R_LoadImagePixels(const char *filename, int matchwidth, int matchheight, int mode, int *real_width, int *real_height)
+{
+	fs_location_t location;
+
+	return R_LoadLocatedImagePixels(filename, matchwidth, matchheight, mode, real_width, real_height, &location);
+}
+
 // Test mod replacement eligibility using the same sources as the image loader.
 qbool R_ImageInGameDir(const char *filename)
 {
-	char basename[MAX_QPATH], name[MAX_QPATH];
-	const image_load_format_t *best;
-	vfsfile_t *file;
+	char basename[MAX_QPATH];
+	image_file_t image;
 	byte *data;
-	qbool in_gamedir = false;
 	int width, height;
 
 	R_ImageBasename(filename, basename, sizeof(basename));
 	// An unusable link falls back to the normal formats, just as the loader does.
-	data = R_LoadLinkedImage(basename, 0, 0, 0, &width, &height, &in_gamedir);
-	if (data) {
-		Q_free(data);
-		return in_gamedir;
+	if (R_OpenLinkedImage(basename, 0, &image)) {
+		data = R_DecodeImage(&image, 0, 0, &width, &height);
+		if (data) {
+			Q_free(data);
+			return image.in_gamedir;
+		}
 	}
-	file = R_OpenImage(basename, 0, name, sizeof(name), &best, &in_gamedir);
-	if (file) {
-		VFS_CLOSE(file);
+	if (R_OpenPlainImage(basename, 0, &image)) {
+		VFS_CLOSE(image.file);
+		return image.in_gamedir;
 	}
-	return in_gamedir;
+	return false;
 }
 
 texture_ref R_LoadTexturePixels(byte *data, const char *identifier, int width, int height, int mode)

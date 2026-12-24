@@ -41,6 +41,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #include "fs.h"
 #include "vfs.h"
 #include <sys/stat.h>
+#include <time.h>
 #ifdef _WIN32
 #include <errno.h>
 #else
@@ -77,7 +78,6 @@ char *com_filesearchpath;
 */
 
 int		fs_filepos;
-char	fs_netpath[MAX_OSPATH];
 
 // WARNING: if u add some FS related global variable then made appropriate change to FS_ShutDown() too, if required.
 
@@ -96,6 +96,7 @@ int		userdir_type = -1;
 
 searchpath_t	*fs_searchpaths = NULL;
 searchpath_t	*fs_base_searchpaths = NULL;	// without gamedirs
+static unsigned int fs_mounts;	// search paths added so far
 
 #if defined(WITH_ZIP) && !defined(SERVERONLY)
 // Kept outside the game search paths so installed files always take precedence.
@@ -139,7 +140,8 @@ static cvar_t fs_savegame_home = { "fs_savegame_home", "1" };
 static void FS_CreatePathRelative(const char *pname, int relativeto);
 static int FS_LocateFile(const char *filename, FSLF_ReturnType_e returntype, flocation_t *loc, qbool use_cache, qbool regular_only, const fs_bucket_t *known_entry);
 static vfsfile_t *FS_OpenVFSInternal(const char *filename, char *mode, relativeto_t relativeto,
-                                   qbool use_cache, const char **search_path);
+                                   qbool use_cache, const char **search_path, fs_location_t *location);
+static const char *FS_SearchPathName(const searchpath_t *path);
 void FS_EnumerateFiles (char *match, int (*func)(char *, int, void *), void *parm);
 int FS_FileOpenRead (char *path, FILE **hndl);
 void FS_ReloadPackFiles_f(void);
@@ -330,12 +332,11 @@ int FS_FOpenPathFile (const char *filename, FILE **file) {
 
 	*file = NULL;
 	fs_filepos = 0;
-	fs_netpath[0] = 0;
 
 	if ((*file = fopen (filename, "rb"))) {
 
 		if (developer.value)
-			Sys_Printf ("FindFile: %s\n", fs_netpath);
+			Sys_Printf ("FindFile: %s\n", filename);
 
 		return (int)FS_FileLength(*file);
 	}
@@ -445,7 +446,7 @@ vfsfile_t *FS_OpenInstalledGameFile(const char *path, const char **search_path, 
 {
 	const char *found = NULL;
 	// Configs may be added outside the engine while the file cache is active.
-	vfsfile_t *vf = FS_OpenVFSInternal(path, "rb", FS_GAME, false, &found);
+	vfsfile_t *vf = FS_OpenVFSInternal(path, "rb", FS_GAME, false, &found, NULL);
 
 	if (refused) {
 		*refused = false;
@@ -1302,7 +1303,32 @@ static void FS_OverrideDirectories(unsigned int mask, fs_override_dirs_t *list)
 	}
 }
 
-static vfsfile_t *FS_OpenLooseOverride(const char *filename, unsigned int mask, const char **search_path)
+// Leaves the id empty when the file's state can't be read, and while the file is
+// so new that another change could leave it with the same times.
+static void FS_LocateLooseFile(vfsfile_t *file, const char *dir, const char *filename, fs_location_t *location)
+{
+	long long newest = (long long)time(NULL) - 2;
+	vfsosstate_t state;
+
+	if (!VFSOS_GetState(file, &state) || state.mtime > newest || state.ctime > newest ||
+		!FS_FormatOSPath(location->id, sizeof(location->id), "file %lld %lld %lld %s/%s", state.mtime, state.ctime, state.size, dir, filename)) {
+		location->id[0] = '\0';
+	}
+}
+
+// The mount number tells apart archives that took turns at the same path.
+static void FS_LocateArchiveEntry(const flocation_t *loc, fs_location_t *location)
+{
+	const char *archive = FS_SearchPathName(loc->search);
+	struct stat st;
+	long long mtime = stat(archive, &st) == 0 ? (long long)st.st_mtime : 0;
+
+	if (!FS_FormatOSPath(location->id, sizeof(location->id), "pack %u %lld %d %d %s", loc->search->mount, mtime, loc->index, loc->len, archive)) {
+		location->id[0] = '\0';
+	}
+}
+
+static vfsfile_t *FS_OpenLooseOverride(const char *filename, unsigned int mask, const char **search_path, fs_location_t *location)
 {
 	fs_override_dirs_t list;
 	int i;
@@ -1324,6 +1350,9 @@ static vfsfile_t *FS_OpenLooseOverride(const char *filename, unsigned int mask, 
 						break;
 					}
 				}
+			}
+			if (location) {
+				FS_LocateLooseFile(file, list.dirs[i], filename, location);
 			}
 			return file;
 		}
@@ -1385,7 +1414,7 @@ qbool FS_FormatOSPath(char *out, size_t size, const char *format, ...)
  * Open a file using the lookup rules for relativeto. Return NULL on failure.
  */
 static vfsfile_t *FS_OpenVFSInternal(const char *filename, char *mode, relativeto_t relativeto,
-                                   qbool use_cache, const char **search_path)
+                                   qbool use_cache, const char **search_path, fs_location_t *location)
 {
 #ifdef SERVERONLY
 	char cleanpath[MAX_OSPATH];
@@ -1401,7 +1430,7 @@ static vfsfile_t *FS_OpenVFSInternal(const char *filename, char *mode, relativet
 
 	normalized = relativeto == FS_NONE_OS ? NULL : FS_CopyPathWithForwardSlashes(filename);
 	if (normalized) {
-		vfs = FS_OpenVFSInternal(normalized, mode, relativeto, use_cache, search_path);
+		vfs = FS_OpenVFSInternal(normalized, mode, relativeto, use_cache, search_path, location);
 		Q_free(normalized);
 		return vfs;
 	}
@@ -1431,7 +1460,7 @@ static vfsfile_t *FS_OpenVFSInternal(const char *filename, char *mode, relativet
 		}
 		if (!FS_UnsafeFilename(filename) && !FS_HasAmbiguousWindowsPath(filename)) {
 			unsigned int mask = FS_OverrideMask(filename, &use_cache, &entry);
-			vfs = FS_OpenLooseOverride(filename, mask, search_path);
+			vfs = FS_OpenLooseOverride(filename, mask, search_path, location);
 			if (vfs) {
 				return vfs;
 			}
@@ -1453,6 +1482,14 @@ static vfsfile_t *FS_OpenVFSInternal(const char *filename, char *mode, relativet
 			if (vfs && search_path) {
 				*search_path = loc.search->handle;
 			}
+			if (vfs && location) {
+				if (loc.search->funcs == &osfilefuncs) {
+					FS_LocateLooseFile(vfs, loc.search->handle, loc.rawname, location);
+				}
+				else {
+					FS_LocateArchiveEntry(&loc, location);
+				}
+			}
 		}
 #if defined(WITH_ZIP) && !defined(SERVERONLY)
 		if (!vfs) {
@@ -1469,7 +1506,16 @@ static vfsfile_t *FS_OpenVFSInternal(const char *filename, char *mode, relativet
 
 vfsfile_t *FS_OpenVFS(const char *filename, char *mode, relativeto_t relativeto)
 {
-	return FS_OpenVFSInternal(filename, mode, relativeto, true, NULL);
+	return FS_OpenVFSInternal(filename, mode, relativeto, true, NULL, NULL);
+}
+
+// Opens a file for reading as FS_OpenVFS does. The id of location is empty
+// when it is not known which copy was opened, as with FS_NONE_OS and FS_GAME_OS,
+// and for a loose file that changed within the last second or so.
+vfsfile_t *FS_OpenVFSLocated(const char *filename, relativeto_t relativeto, fs_location_t *location)
+{
+	location->id[0] = '\0';
+	return FS_OpenVFSInternal(filename, "rb", relativeto, true, NULL, location);
 }
 
 
@@ -2377,6 +2423,7 @@ static searchpath_t *FS_AddPathHandle(char *probablepath, searchpathfuncs_t *fun
 	searchpath_t *search;
 
 	search = (searchpath_t*)Q_malloc (sizeof(searchpath_t));
+	search->mount = ++fs_mounts;
 	search->copyprotected = copyprotect;
 	search->istemporary = istemporary;
 	search->handle = handle;
@@ -2721,11 +2768,16 @@ qbool FS_FileInGameDir(const char *filename)
 
 // Report the actual override source so shared UI images cannot replace a
 // mod's lump simply because another copy exists somewhere in the mod paths.
-vfsfile_t *FS_OpenGameOverride(const char *filename, qbool *in_gamedir)
+vfsfile_t *FS_OpenGameOverrideLocated(const char *filename, qbool *in_gamedir, fs_location_t *location)
 {
 	const char *source = NULL;
 	searchpath_t *search;
-	vfsfile_t *file = FS_OpenVFSInternal(filename, "rb", FS_GAME_OVERRIDE, true, in_gamedir ? &source : NULL);
+	vfsfile_t *file;
+
+	if (location) {
+		location->id[0] = '\0';
+	}
+	file = FS_OpenVFSInternal(filename, "rb", FS_GAME_OVERRIDE, true, in_gamedir ? &source : NULL, location);
 
 	if (in_gamedir) {
 		*in_gamedir = false;
@@ -2737,6 +2789,11 @@ vfsfile_t *FS_OpenGameOverride(const char *filename, qbool *in_gamedir)
 		}
 	}
 	return file;
+}
+
+vfsfile_t *FS_OpenGameOverride(const char *filename, qbool *in_gamedir)
+{
+	return FS_OpenGameOverrideLocated(filename, in_gamedir, NULL);
 }
 
 // True when the game directory was named with -game on the command line.
@@ -2991,6 +3048,7 @@ static void FS_MapPackage_Open(const char *bspname)
 	search->handle = handle;
 	search->copyprotected = true;
 	search->istemporary = true;
+	search->mount = ++fs_mounts;
 
 	map_package = search;
 	strlcpy(map_package_bsp, bspname, sizeof(map_package_bsp));
