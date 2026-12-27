@@ -1046,7 +1046,8 @@ qbool WinCheckQWURL(void)
 //
 int WINAPI WinMain (HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine, int nCmdShow) 
 {
-	int memsize, i;
+	size_t memsize;
+	int i;
 	double time, oldtime, newtime;
 	MEMORYSTATUS lpBuffer;
 
@@ -1079,17 +1080,9 @@ int WINAPI WinMain (HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLin
 			qconsole_log = fopen(s, "a");
 	}
 
-	// Take the greater of all the available memory or half the total memory,
-	// but at least 8 Mb and no more than 32 Mb, unless they explicitly request otherwise
+	// Clamp the default only. Explicit -mem and -heapsize values override it.
 	lpBuffer.dwLength = sizeof(MEMORYSTATUS);
 	GlobalMemoryStatus (&lpBuffer);
-
-	// Maximum of 2GiB to work around signed int.
-	if(lpBuffer.dwAvailPhys > 0x7FFFFFFF)
-		lpBuffer.dwAvailPhys = 0x7FFFFFFF;
-
-	if(lpBuffer.dwTotalPhys > 0x7FFFFFFF)
-		lpBuffer.dwTotalPhys = 0x7FFFFFFF;
 
 	memsize = lpBuffer.dwAvailPhys;
 
