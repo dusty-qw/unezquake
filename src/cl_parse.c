@@ -5247,17 +5247,22 @@ static void CL_InitialiseDemoMessageIfRequired(void)
 void CL_ParseHiddenDataMessage(void)
 {
 	while (true) {
-		int size = LittleLong(MSG_ReadLong());
+		int size = MSG_ReadLong();
 		int protocol_version = 0, type;
 
-		if (size == -1) {
+		if (msg_badread || size == -1) {
 			break;
 		}
 
-		type = LittleLong(MSG_ReadShort());
-		while (type == 0xFFFF && size > 0) {
-			type = LittleLong(MSG_ReadShort());
+		// MSG_ReadShort returns a signed value; hidden message types are unsigned.
+		type = (unsigned short)MSG_ReadShort();
+		while (!msg_badread && type == mvdhidden_extended) {
+			type = (unsigned short)MSG_ReadShort();
 			++protocol_version;
+		}
+
+		if (msg_badread) {
+			return;
 		}
 
 		if (protocol_version != 0) {
