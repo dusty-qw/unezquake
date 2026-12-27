@@ -23,6 +23,8 @@
 
 #include "hash.h"
 
+int64_t VFS_SeekPosition(int64_t current, int64_t length, int64_t offset, int whence);
+
 //=================================
 // Quake filesystem
 //=================================
@@ -34,8 +36,8 @@ typedef struct {
 	struct searchpath_s *search;
 	int             index;
 	char            rawname[MAX_OSPATH];
-	int             offset;
-	int             len;
+	int64_t         offset;
+	int64_t         len;
 } flocation_t;
 
 typedef struct {
@@ -120,9 +122,9 @@ qbool FSZIP_RefreshFilter(void *handle, qbool (*accept)(const char *name, unsign
 //=============================
 int VFSTCP_ReadBytes (struct vfsfile_s *file, void *buffer, int bytestoread, vfserrno_t *err);
 int VFSTCP_WriteBytes (struct vfsfile_s *file, const void *buffer, int bytestowrite);
-int VFSTCP_Seek (struct vfsfile_s *file, unsigned long pos, int whence);
-unsigned long VFSTCP_Tell (struct vfsfile_s *file);
-unsigned long VFSTCP_GetLen (struct vfsfile_s *file);
+int VFSTCP_Seek (struct vfsfile_s *file, int64_t pos, int whence);
+int64_t VFSTCP_Tell (struct vfsfile_s *file);
+int64_t VFSTCP_GetLen (struct vfsfile_s *file);
 void VFSTCP_Close (struct vfsfile_s *file);
 void VFSTCP_Tick(void);
 vfsfile_t *FS_OpenTCP(char *name);
@@ -152,17 +154,8 @@ qbool FSMMAP_IsMemoryMapped(vfsfile_t* file);
 extern searchpathfuncs_t doomwadfilefuncs;
 #endif //DOOMWADS
 
-// FS_FLocateFile return type.
-typedef enum
-{
-	FSLFRT_IFFOUND,			// return true if file found, false if not found.
-	FSLFRT_LENGTH,			// return file length if found, -1 if not found.
-	FSLFRT_DEPTH_OSONLY,	// return depth (no paks), 0x7fffffff if not found.
-	FSLFRT_DEPTH_ANYPATH	// return depth, 0x7fffffff if not found.
-} FSLF_ReturnType_e;
-
 void FS_FlushFSHash(void);
-int FS_FLocateFile(const char *filename, FSLF_ReturnType_e returntype, flocation_t *loc);
+qbool FS_FLocateFile(const char *filename, flocation_t *loc);
 qbool FS_FileInGameDir(const char *filename);
 vfsfile_t *FS_OpenGameOverride(const char *filename, qbool *in_gamedir);
 vfsfile_t *FS_OpenGameOverrideLocated(const char *filename, qbool *in_gamedir, fs_location_t *location);

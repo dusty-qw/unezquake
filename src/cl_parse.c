@@ -23,6 +23,7 @@ $Id: cl_parse.c,v 1.135 2007-10-28 19:56:44 qqshka Exp $
 #include "quakedef.h"
 #include "cl_session.h"
 #include "ezcsqc.h"
+#include <limits.h>
 #include <errno.h>
 #include "gl_model.h"
 #include "cdaudio.h"
@@ -954,8 +955,10 @@ int CL_RequestADownloadChunk(void)
 
 		if (!recievedblock[b&(MAXBLOCKS-1)]) // Don't ask for ones we've already got.
 		{
-			if (b >= (downloadsize+DLBLOCKSIZE-1)/DLBLOCKSIZE)	// Don't ask for blocks that are over the size of the file.
+			// Skip blocks beyond the end of the file.
+			if (b >= ((int64_t)downloadsize + DLBLOCKSIZE - 1) / DLBLOCKSIZE) {
 				continue;
+			}
 			return b;
 		}
 	}
@@ -980,6 +983,11 @@ void CL_SendChunkDownloadReq(void)
 		{
 			const char *version = Info_ValueForKey(cl.serverinfo, "*version");
 
+			if (receivedbytes != downloadsize) {
+				return;
+			}
+			cls.downloadpercent = 100;
+
 			// stopdownload clears the server's demo queue, so signal completion with nextdl.
 			if (strstr(version, "MVDSV") || !strncmp(version, "EZQUAKE ", sizeof("EZQUAKE ") - 1)) {
 				CL_SendClientCommand(true, "nextdl %d %d %d", i, cls.downloadpercent, chunked_download_number);
@@ -987,7 +995,6 @@ void CL_SendChunkDownloadReq(void)
 				CL_SendClientCommand(true, "stopdownload");
 			}
 
-			cls.downloadpercent = 100;
 			CL_FinishDownload(); // this also request next dl
 		}
 		else
@@ -1035,6 +1042,8 @@ void CL_ParseChunkedDownload(void)
 	int totalsize;
 	int chunknum;
 	char data[DLBLOCKSIZE];
+	int64_t offset;
+	size_t bytes;
 	double tm;
 
 	chunknum = MSG_ReadLong();
@@ -1042,6 +1051,11 @@ void CL_ParseChunkedDownload(void)
 	{
 		totalsize = MSG_ReadLong();
 		svname    = MSG_ReadString();
+
+		// A local stop already advanced the queue. Ignore its acknowledgement.
+		if (totalsize == -3 && !cls.download) {
+			return;
+		}
 
 		if (cls.download) 
 		{ 
@@ -1139,7 +1153,23 @@ void CL_ParseChunkedDownload(void)
 		return;
 	}
 
-	receivedbytes += DLBLOCKSIZE;
+	offset = (int64_t)chunknum * DLBLOCKSIZE;
+	if (offset >= downloadsize) {
+		return;
+	}
+	bytes = (size_t)min(DLBLOCKSIZE, downloadsize - offset);
+
+	// Commit this block before advancing the request window.
+	if (FS_FileSeek(cls.download, offset, SEEK_SET) ||
+		fwrite(data, 1, bytes, cls.download) != bytes || fflush(cls.download)) {
+		Com_Printf("Failed to write %s\n", cls.downloadtempname);
+		CL_SendClientCommand(true, "stopdownload");
+		cls.downloadpercent = 0;
+		CL_FinishDownload();
+		return;
+	}
+
+	receivedbytes += (int)bytes;
 	recievedblock[chunknum&(MAXBLOCKS-1)] = true;
 
 	while(recievedblock[firstblock&(MAXBLOCKS-1)])
@@ -1148,13 +1178,7 @@ void CL_ParseChunkedDownload(void)
 		firstblock++;
 	}
 
-	fseek(cls.download, chunknum * DLBLOCKSIZE, SEEK_SET);
-	if (downloadsize - chunknum * DLBLOCKSIZE < DLBLOCKSIZE)	//final block is actually meant to be smaller than we recieve.
-		fwrite(data, 1, downloadsize - chunknum * DLBLOCKSIZE, cls.download);
-	else
-		fwrite(data, 1, DLBLOCKSIZE, cls.download);
-
-	cls.downloadpercent = receivedbytes/(float)downloadsize*100;
+	cls.downloadpercent = (int)((int64_t)receivedbytes * 100 / downloadsize);
 
 	tm = Sys_DoubleTime() - cls.downloadstarttime; // how long we dl-ing
 	cls.downloadrate = (tm ? receivedbytes / 1024 / tm : 0); // some average dl speed in KB/s
@@ -1193,7 +1217,10 @@ void CL_RequestNextDownload (void)
 void CL_FinishDownload(void)
 {
 	if (cls.download) {
-		fclose (cls.download);
+		int failed = ferror(cls.download);
+		if (fclose(cls.download) || failed) {
+			cls.downloadpercent = 0;
+		}
 
 		if (cls.downloadpercent == 100) {
 			Com_DPrintf("Download took %.1f seconds\n", Sys_DoubleTime() - cls.downloadstarttime);
@@ -1244,7 +1271,7 @@ void CL_ParseDownload (void)
 
 	double current = Sys_DoubleTime();
 	static double time = 0;
-	static int s = 0;
+	static int64_t s = 0;
 
 	#ifdef FTE_PEXT_CHUNKEDDOWNLOADS
 	if (cls.fteprotocolextensions & FTE_PEXT_CHUNKEDDOWNLOADS)
@@ -1314,7 +1341,11 @@ void CL_ParseDownload (void)
 		}
 	}
 
-	fwrite (net_message.data + msg_readcount, 1, size, cls.download);
+	// Drain the transfer after a write error. CL_FinishDownload checks ferror
+	// and discards the incomplete file before advancing the queue.
+	if (!ferror(cls.download) && fwrite(net_message.data + msg_readcount, 1, size, cls.download) != (size_t)size) {
+		Com_Printf("Failed to write %s\n", cls.downloadtempname);
+	}
 	msg_readcount += size;
 
 	if (percent != 100) 
@@ -1353,7 +1384,7 @@ void CL_NextUpload(void)
 	int		r;
 	int		percent;
 	int		size;
-	static int s = 0;
+	static int64_t s = 0;
 	double current = Sys_DoubleTime();
 	static double	time;
 
@@ -1361,8 +1392,6 @@ void CL_NextUpload(void)
 		return;
 
 	r = min(cls.upload_size - cls.upload_pos, (int)sizeof(buffer));
-	MSG_WriteByte (&cls.netchan.message, clc_upload);
-	MSG_WriteShort (&cls.netchan.message, r);
 
 	if (cls.is_file)
 	{
@@ -1379,8 +1408,10 @@ void CL_NextUpload(void)
 	}
 	cls.upload_pos += r;
 	size = cls.upload_size ? cls.upload_size : 1;
-	percent = cls.upload_pos * 100 / size;
+	percent = (int)((int64_t)cls.upload_pos * 100 / size);
 	cls.uploadpercent = percent;
+	MSG_WriteByte (&cls.netchan.message, clc_upload);
+	MSG_WriteShort (&cls.netchan.message, r);
 	MSG_WriteByte (&cls.netchan.message, percent);
 	SZ_Write (&cls.netchan.message, buffer, r);
 
@@ -1448,6 +1479,7 @@ void CL_StartFileUpload (void)
 {
 	char *name;
 	int i;
+	int64_t length;
 	extern cvar_t cl_allow_uploads;
 
 	if (!cl_allow_uploads.integer)
@@ -1504,7 +1536,13 @@ void CL_StartFileUpload (void)
 		return;
 	}
 
-	cls.upload_size = FS_FileLength(cls.upload);
+	length = FS_FileLength(cls.upload);
+	if (length < 0 || length > INT_MAX) {
+		Com_Printf("Invalid upload size for %s\n", cls.uploadname);
+		CL_StopUpload();
+		return;
+	}
+	cls.upload_size = (int)length;
 	cls.upload_pos = 0;
 
 	Com_Printf ("Upload starting: %s (%d bytes)...\n", cls.uploadname, cls.upload_size);

@@ -211,7 +211,7 @@ void *MUI_LoadFile(const char *path, int *size)
 		return NULL;
 	}
 
-	length = VFS_GETLEN(f);
+	length = VFS_SingleReadSize(f);
 	if (length <= 0) {
 		VFS_CLOSE(f);
 		return NULL;

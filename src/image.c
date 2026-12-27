@@ -1176,7 +1176,11 @@ byte *Image_LoadTGA(vfsfile_t *fin, const char *filename, int matchwidth, int ma
 
 	if (!fin && !(fin = FS_OpenVFS(filename, "rb", FS_GAME_OVERRIDE)))
 		return NULL;
-	filesize = VFS_GETLEN(fin);
+	filesize = VFS_SingleReadSize(fin);
+	if (filesize < 19) {
+		VFS_CLOSE(fin);
+		return NULL;
+	}
 	fileBuffer = (byte *) Q_malloc(filesize);
 
 	if (VFS_READ(fin, fileBuffer, filesize, NULL) != filesize) {
@@ -1184,9 +1188,6 @@ byte *Image_LoadTGA(vfsfile_t *fin, const char *filename, int matchwidth, int ma
 		TGA_ERROR("Image_LoadTGA: %s could not be read\n");
 	}
 	VFS_CLOSE(fin);
-
-	if (filesize < 19)
-		TGA_ERROR(NULL);
 
 	header.idLength = fileBuffer[0];
 	header.colormapType = fileBuffer[1];
@@ -1667,8 +1668,12 @@ byte *Image_LoadJPEG(vfsfile_t *fin, const char *filename, int matchwidth, int m
 
 	if (!fin && !(fin = FS_OpenVFS(filename, "rb", FS_GAME_OVERRIDE)))
 		return NULL;
-	filesize = VFS_GETLEN(fin);
+	filesize = VFS_SingleReadSize(fin);
 
+	if (filesize <= 0) {
+		VFS_CLOSE(fin);
+		return NULL;
+	}
 	infile = (byte *) Q_malloc(length = filesize);
 	if (VFS_READ(fin, infile, filesize, NULL) != filesize) 
 	{
@@ -1801,7 +1806,7 @@ byte *Image_LoadPCX (vfsfile_t *fin, const char *filename, int matchwidth, int m
 
 	if (!fin && !(fin = FS_OpenVFS(filename, "rb", FS_GAME_OVERRIDE)))
 		return NULL;
-	filesize = VFS_GETLEN(fin);
+	filesize = VFS_SingleReadSize(fin);
 
 	// The header is read and byte-swapped in place
 	if (filesize < (int)offsetof(pcx_t, data)) {
