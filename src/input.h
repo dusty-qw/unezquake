@@ -46,6 +46,7 @@ void CL_InitInput (void);
 void IN_ResetAutohopState(void);
 void CL_SendClientCommand(qbool reliable, char *format, ...);
 void CL_SendCmd (void);
+float CL_PendingCmd(usercmd_t *cmd); // what CL_SendCmd would build now; returns its length in seconds
 void CL_BaseMove (usercmd_t *cmd);
 float CL_KeyState (kbutton_t *key, qbool lookbutton);
 qbool Key_TryMovementProtected(const char *cmd, qbool down, int key);
