@@ -1451,7 +1451,7 @@ typedef struct scr_sshot_target_s {
 	char fileName[128];
 	byte* buffer;
 	qbool freeMemory;
-	qbool movie_capture;
+	qbool apng_frame;
 	size_t width;
 	size_t height;
 	image_format_t format;
