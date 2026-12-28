@@ -942,9 +942,10 @@ char *Config_CreateSnapshot(void)
 	long length;
 #ifdef _WIN32
 	char directory[MAX_PATH], filename[MAX_PATH];
+	DWORD directory_length = GetTempPathA(sizeof(directory), directory);
 	// Windows tmpfile() can require access to the drive root. Use the user's
 	// temporary directory and the CRT's delete-on-close mode instead.
-	if (COM_GetTempDir(directory, sizeof(directory)) < 0 ||
+	if (!directory_length || directory_length >= sizeof(directory) ||
 		!GetTempFileNameA(directory, "uqh", 0, filename)) {
 		return NULL;
 	}
