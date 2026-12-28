@@ -225,6 +225,7 @@ set(common_headers
         ${SOURCE_DIR}/zone.h
 )
 set(common
+        ${SOURCE_DIR}/sys_dir.c
         ${SOURCE_DIR}/cmd.c
         ${SOURCE_DIR}/cmodel.c
         ${SOURCE_DIR}/com_msg.c

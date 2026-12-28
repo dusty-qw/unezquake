@@ -560,22 +560,33 @@ static qbool MUI_IsDemoFile(const char *name)
 	return false;
 }
 
-static const char *MUI_JoinPath(const char *dir, const char *subdir)
+// These paths become quoted console arguments. Quotes and control characters
+// cannot be represented by that command syntax.
+static qbool MUI_QuotedPath(const char *path)
 {
-	static char path[MAX_OSPATH];
+	const unsigned char *p = (const unsigned char *)path;
 
-	if (subdir && subdir[0]) {
-		snprintf(path, sizeof(path), "%s/%s", dir, subdir);
+	for (; *p; ++p) {
+		if (*p < ' ' || *p == '"') {
+			return false;
+		}
 	}
-	else {
-		strlcpy(path, dir, sizeof(path));
-	}
-	return path;
+	return true;
+}
+
+static qbool MUI_FileName(const char *name)
+{
+	return name && *name && MUI_QuotedPath(name) && !strchr(name, '/') && !strchr(name, '\\');
+}
+
+static qbool MUI_JoinPath(char *path, size_t size, const char *dir, const char *subdir)
+{
+	return FS_FormatOSPath(path, size, "%s%s%s", dir, subdir && *subdir ? "/" : "", subdir ? subdir : "");
 }
 
 static qbool MUI_SafeSubdir(const char *subdir)
 {
-	return !subdir || (!strstr(subdir, "..") && subdir[0] != '/' && subdir[0] != '\\');
+	return !subdir || (MUI_QuotedPath(subdir) && !strstr(subdir, "..") && subdir[0] != '/' && !strchr(subdir, '\\'));
 }
 
 const char *MUI_Demos_Root(void)
@@ -583,21 +594,43 @@ const char *MUI_Demos_Root(void)
 	return CL_DemoDirectory();
 }
 
-int MUI_Demos_List(const char *subdir, mui_file_t *out, int max)
+int MUI_Demos_List(const char *subdir, mui_file_t *out, int max, mui_bool *incomplete)
 {
 	dir_t dir;
+	char path[MAX_OSPATH];
 	int i, count = 0;
 
-	if (!MUI_SafeSubdir(subdir)) {
+	if (incomplete) {
+		*incomplete = false;
+	}
+	if (!MUI_SafeSubdir(subdir) || !MUI_JoinPath(path, sizeof(path), CL_DemoDirectory(), subdir) || !MUI_QuotedPath(path)) {
+		if (incomplete) {
+			*incomplete = true;
+		}
 		return 0;
 	}
 
-	dir = Sys_listdir(MUI_JoinPath(CL_DemoDirectory(), subdir), ".*", SORT_BY_DATE);
-	for (i = 0; i < dir.numfiles && count < max; i++) {
+	dir = Sys_listdir(path, ".*", SORT_BY_DATE);
+	if (incomplete) {
+		*incomplete = dir.incomplete;
+	}
+	for (i = 0; i < dir.numfiles; i++) {
 		file_t *f = &dir.files[i];
 
 		if (!f->isdir && !MUI_IsDemoFile(f->name)) {
 			continue;
+		}
+		if (!MUI_FileName(f->name)) {
+			if (incomplete) {
+				*incomplete = true;
+			}
+			continue;
+		}
+		if (count >= max) {
+			if (incomplete) {
+				*incomplete = true;
+			}
+			break;
 		}
 		strlcpy(out[count].name, f->name, sizeof(out[count].name));
 		out[count].size = f->size;
@@ -610,21 +643,27 @@ int MUI_Demos_List(const char *subdir, mui_file_t *out, int max)
 
 void MUI_Demos_Play(const char *subdir, const char *name)
 {
-	char path[MAX_OSPATH];
+	char directory[MAX_OSPATH], path[MAX_OSPATH];
 
-	if (!MUI_SafeSubdir(subdir) || !name || strchr(name, '"') || strchr(name, '/') || strchr(name, '\\')) {
+	if (!MUI_SafeSubdir(subdir) || !MUI_FileName(name)) {
 		return;
 	}
 
-	snprintf(path, sizeof(path), "%s/%s", MUI_JoinPath(CL_DemoDirectory(), subdir), name);
+	if (!MUI_JoinPath(directory, sizeof(directory), CL_DemoDirectory(), subdir) ||
+		!FS_FormatOSPath(path, sizeof(path), "%s/%s", directory, name) || !MUI_QuotedPath(path)) {
+		Com_Printf("Cannot play demo: path is too long or contains unsupported characters\n");
+		return;
+	}
 	Cbuf_AddText(va("playdemo \"%s\"\n", path));
 }
 
 const char *MUI_ConfigsDir(void)
 {
-	static char dir[MAX_OSPATH];
+	static char dir[MAX_PATH];
 
-	strlcpy(dir, Menu_Options_ConfigsDir(), sizeof(dir));
+	if (!FS_FormatOSPath(dir, sizeof(dir), "%s", Menu_Options_ConfigsDir())) {
+		dir[0] = '\0';
+	}
 	return dir;
 }
 
@@ -633,14 +672,36 @@ const char *MUI_ScriptsDir(void)
 	return Menu_Options_ScriptsDir();
 }
 
-int MUI_ListFiles(const char *dir, const char *extensions_regex, mui_file_t *out, int max)
+int MUI_ListFiles(const char *dir, const char *extensions_regex, mui_file_t *out, int max, mui_bool *incomplete)
 {
-	dir_t listing = Sys_listdir(dir, extensions_regex, SORT_BY_NAME);
+	dir_t listing;
 	int i, count = 0;
 
-	for (i = 0; i < listing.numfiles && count < max; i++) {
+	if (!dir || !*dir) {
+		if (incomplete) {
+			*incomplete = true;
+		}
+		return 0;
+	}
+	listing = Sys_listdir(dir, extensions_regex, SORT_BY_NAME);
+	if (incomplete) {
+		*incomplete = listing.incomplete;
+	}
+	for (i = 0; i < listing.numfiles; i++) {
 		if (listing.files[i].isdir) {
 			continue;
+		}
+		if (!MUI_FileName(listing.files[i].name)) {
+			if (incomplete) {
+				*incomplete = true;
+			}
+			continue;
+		}
+		if (count >= max) {
+			if (incomplete) {
+				*incomplete = true;
+			}
+			break;
 		}
 		strlcpy(out[count].name, listing.files[i].name, sizeof(out[count].name));
 		out[count].size = listing.files[i].size;
@@ -649,6 +710,22 @@ int MUI_ListFiles(const char *dir, const char *extensions_regex, mui_file_t *out
 		count++;
 	}
 	return count;
+}
+
+mui_bool MUI_LoadConfigFile(const char *name, mui_bool script)
+{
+	char command[MAX_OSPATH];
+	int length;
+
+	if (!MUI_FileName(name)) {
+		return false;
+	}
+	length = snprintf(command, sizeof(command), script ? "exec \"cfg/%s\"\n" : "cfg_load \"%s\"\n", name);
+	if (length < 0 || (size_t)length >= sizeof(command)) {
+		return false;
+	}
+	Cbuf_AddText(command);
+	return true;
 }
 
 //=============================================================================

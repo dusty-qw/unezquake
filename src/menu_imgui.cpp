@@ -164,6 +164,7 @@ std::vector<mui_file_t> demo_files;
 std::string demo_subdir;
 bool demo_dir_initialised = false;
 bool demo_list_dirty = true;
+mui_bool demo_list_incomplete = false;
 char demo_search[128];
 
 // settings
@@ -178,6 +179,7 @@ enum ConfigPopup { CONFIG_POPUP_NONE, CONFIG_POPUP_IMPORT, CONFIG_POPUP_EXPORT, 
 ConfigPopup config_popup = CONFIG_POPUP_NONE;
 bool config_popup_opening = false;
 std::vector<mui_file_t> config_files;
+mui_bool config_list_incomplete = false;
 char export_name[128];
 
 //=============================================================================
@@ -1537,13 +1539,13 @@ void RefreshDemos()
 		// most installs keep demos in <gamedir>/demos
 		std::vector<mui_file_t> probe(1);
 		demo_dir_initialised = true;
-		if (MUI_Demos_List("demos", probe.data(), 1) > 0) {
+		if (MUI_Demos_List("demos", probe.data(), 1, nullptr) > 0) {
 			demo_subdir = "demos";
 		}
 	}
 
 	demo_files.resize(4096);
-	int count = MUI_Demos_List(demo_subdir.c_str(), demo_files.data(), (int)demo_files.size());
+	int count = MUI_Demos_List(demo_subdir.c_str(), demo_files.data(), (int)demo_files.size(), &demo_list_incomplete);
 	demo_files.resize(std::max(0, count));
 	std::stable_sort(demo_files.begin(), demo_files.end(), [](const mui_file_t &a, const mui_file_t &b) {
 		if (a.is_dir != b.is_dir) {
@@ -1557,17 +1559,17 @@ void RefreshDemos()
 	demo_list_dirty = false;
 }
 
-void FormatSize(char *buf, size_t size, int bytes)
+void FormatSize(char *buf, size_t size, int64_t bytes)
 {
 	if (bytes >= 1024 * 1024) {
 		snprintf(buf, size, "%.1f MB", bytes / (1024.0 * 1024.0));
 	}
 	else {
-		snprintf(buf, size, "%d KB", std::max(1, bytes / 1024));
+		snprintf(buf, size, "%d KB", (int)std::max<int64_t>(1, bytes / 1024));
 	}
 }
 
-void FormatTime(char *buf, size_t size, int unix_time)
+void FormatTime(char *buf, size_t size, time_t unix_time)
 {
 	time_t t = (time_t)unix_time;
 	struct tm tm;
@@ -1630,6 +1632,12 @@ void DrawDemos()
 		ImGui::SetNextItemWidth(-FLT_MIN);
 		ImGui::InputTextWithHint("##demosearch", "Filter demos...", demo_search, sizeof(demo_search));
 		ImGui::Spacing();
+		if (demo_list_incomplete) {
+			ImGui::TextWrapped("The demo list is incomplete. Some entries could not be listed.");
+		}
+		else if (demo_files.empty()) {
+			ImGui::TextWrapped("No demos here. Demos you record (or download) into this folder show up here.");
+		}
 
 		ImGuiTableFlags flags = ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY | ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_SizingStretchProp
 			| ImGuiTableFlags_PadOuterX;
@@ -1685,9 +1693,6 @@ void DrawDemos()
 				demo_subdir = demo_subdir.empty() ? enter_dir : demo_subdir + "/" + enter_dir;
 				demo_list_dirty = true;
 			}
-		}
-		if (demo_files.empty()) {
-			TextDim("No demos here. Demos you record (or download) into this folder show up here.");
 		}
 	}
 	ImGui::EndChild();
@@ -1753,12 +1758,13 @@ void OpenConfigPopup(ConfigPopup popup)
 	config_popup = popup;
 	config_popup_opening = true;
 	config_files.resize(1024);
+	config_list_incomplete = false;
 	int count = 0;
 	if (popup == CONFIG_POPUP_IMPORT) {
-		count = MUI_ListFiles(MUI_ConfigsDir(), "\\.(cfg|txt)$", config_files.data(), (int)config_files.size());
+		count = MUI_ListFiles(MUI_ConfigsDir(), "\\.(cfg|txt)$", config_files.data(), (int)config_files.size(), &config_list_incomplete);
 	}
 	else if (popup == CONFIG_POPUP_SCRIPT) {
-		count = MUI_ListFiles(MUI_ScriptsDir(), "\\.(cfg|txt)$", config_files.data(), (int)config_files.size());
+		count = MUI_ListFiles(MUI_ScriptsDir(), "\\.(cfg|txt)$", config_files.data(), (int)config_files.size(), &config_list_incomplete);
 	}
 	config_files.resize(std::max(0, count));
 	export_name[0] = '\0';
@@ -1819,19 +1825,14 @@ void DrawConfigPopups()
 		else {
 			TextDim("%s", config_popup == CONFIG_POPUP_IMPORT ? MUI_ConfigsDir() : MUI_ScriptsDir());
 			ImGui::BeginChild("##files", ImVec2(0, S(260)), ImGuiChildFlags_Borders);
-			if (config_files.empty()) {
+			if (config_list_incomplete) {
+				ImGui::TextWrapped("The file list is incomplete. Some entries could not be listed.");
+			}
+			else if (config_files.empty()) {
 				TextDim("No files found.");
 			}
 			for (const mui_file_t &f : config_files) {
-				if (ImGui::Selectable(f.name)) {
-					char cmd[256];
-					if (config_popup == CONFIG_POPUP_IMPORT) {
-						snprintf(cmd, sizeof(cmd), "cfg_load \"%s\"", f.name);
-					}
-					else {
-						snprintf(cmd, sizeof(cmd), "exec \"cfg/%s\"", f.name);
-					}
-					MUI_Command(cmd);
+				if (ImGui::Selectable(f.name) && MUI_LoadConfigFile(f.name, config_popup == CONFIG_POPUP_SCRIPT)) {
 					ImGui::CloseCurrentPopup();
 					config_popup = CONFIG_POPUP_NONE;
 				}

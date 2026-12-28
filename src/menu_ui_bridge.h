@@ -20,6 +20,9 @@ See the GNU General Public License for more details.
 #ifndef __MENU_UI_BRIDGE_H__
 #define __MENU_UI_BRIDGE_H__
 
+#include <stdint.h>
+#include <time.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -137,15 +140,15 @@ void MUI_Browser_AddServer(const char *address);
 
 typedef struct mui_file_s {
 	char name[196];
-	int size;
-	int time;                  // unix time of last modification
+	int64_t size;
+	time_t time;               // unix time of last modification
 	mui_bool is_dir;
 } mui_file_t;
 
 // root directory for demos (demo_dir, or the game directory)
 const char *MUI_Demos_Root(void);
-// lists demos and directories of <root>/<subdir>, returns the number of entries
-int MUI_Demos_List(const char *subdir, mui_file_t *out, int max);
+// Lists demos and directories of <root>/<subdir>. incomplete may be NULL.
+int MUI_Demos_List(const char *subdir, mui_file_t *out, int max, mui_bool *incomplete);
 void MUI_Demos_Play(const char *subdir, const char *name);
 
 // directories of the classic menu's "Import config" and "Load script"
@@ -153,7 +156,9 @@ const char *MUI_ConfigsDir(void);
 const char *MUI_ScriptsDir(void);
 
 // lists files with one of the extensions (".cfg|.txt") in dir, returns the number of entries
-int MUI_ListFiles(const char *dir, const char *extensions_regex, mui_file_t *out, int max);
+int MUI_ListFiles(const char *dir, const char *extensions_regex, mui_file_t *out, int max, mui_bool *incomplete);
+// Queue cfg_load, or exec in cfg/ when script is true. False leaves the queue unchanged.
+mui_bool MUI_LoadConfigFile(const char *name, mui_bool script);
 
 //
 // settings: the same pages as the classic options menu

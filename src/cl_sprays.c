@@ -229,7 +229,7 @@ static void CL_SprayTryCommitPending(void);
 static cl_spray_texture_t *CL_SprayTextureCacheForName(const char *filename);
 static cl_spray_texture_t *CL_SprayTextureCacheForHash(unsigned long long hash);
 static cl_server_spray_cache_t *CL_SprayServerCacheForHash(unsigned long long hash);
-void FS_EnumerateFiles(char *match, int (*func)(char *, int, void *), void *parm);
+void FS_EnumerateFiles(char *match, sys_enum_cb_t func, void *parm);
 
 #ifdef RENDERER_OPTION_MODERN_OPENGL
 void GL_AddTextureToArray(texture_ref arrayTexture, int index, texture_ref tex2dname, qbool tile);
@@ -821,7 +821,7 @@ typedef struct cl_spray_preload_s {
 	int loaded;
 } cl_spray_preload_t;
 
-static int CL_SprayPreloadFile(char *name, int size, void *parm)
+static int CL_SprayPreloadFile(char *name, int64_t size, void *parm)
 {
 	char filename[MAX_QPATH];
 	char stripped[MAX_QPATH];
