@@ -1388,6 +1388,73 @@ int PR_InputToCommand(const inputvars_t *input, usercmd_t *ucmd)
 	return Q_rint(boundf(0, input->timelength * 1000, MAX_INPUT_MSEC));
 }
 
+// the input_* globals of the progs
+static struct {
+	char *name;
+	etype_t type;
+	size_t value; // offset in inputvars_t
+	int global;   // offset in pr_globals, 0 when the progs does not have it
+} input_globals[] = {
+	{ "input_timelength", ev_float, offsetof(inputvars_t, timelength), 0 },
+	{ "input_angles", ev_vector, offsetof(inputvars_t, angles), 0 },
+	{ "input_movevalues", ev_vector, offsetof(inputvars_t, movevalues), 0 },
+	{ "input_buttons", ev_float, offsetof(inputvars_t, buttons), 0 },
+	{ "input_impulse", ev_float, offsetof(inputvars_t, impulse), 0 },
+	{ "input_sequence", ev_float, offsetof(inputvars_t, sequence), 0 },
+};
+
+// keeps the values the progs has no global for
+static inputvars_t progs_input;
+
+void PR1_FindInputGlobals(void)
+{
+	extern ddef_t *ED_FindGlobal(char *name);
+	ddef_t *def;
+	int i;
+
+	if (!progs) {
+		return;
+	}
+
+	memset(&progs_input, 0, sizeof(progs_input));
+	for (i = 0; i < ARRAY_LEN(input_globals); i++) {
+		def = ED_FindGlobal(input_globals[i].name);
+		input_globals[i].global = (def && (def->type & ~DEF_SAVEGLOBAL) == input_globals[i].type) ? def->ofs : 0;
+	}
+}
+
+static void PR1_CopyInputGlobals(qbool to_progs)
+{
+	int i;
+
+	for (i = 0; i < ARRAY_LEN(input_globals); i++) {
+		float *global = &pr_globals[input_globals[i].global];
+		float *value = (float *)((byte *)&progs_input + input_globals[i].value);
+		size_t size = input_globals[i].type == ev_vector ? sizeof(vec3_t) : sizeof(float);
+
+		if (input_globals[i].global) {
+			memcpy(to_progs ? global : value, to_progs ? value : global, size);
+		}
+	}
+}
+
+void PR1_SetClientInput(const usercmd_t *ucmd, int sequence)
+{
+	PR_CommandToInput(ucmd, sequence, &progs_input);
+	PR1_CopyInputGlobals(true);
+}
+
+int PR1_GetClientInput(usercmd_t *ucmd)
+{
+	PR1_CopyInputGlobals(false);
+	return PR_InputToCommand(&progs_input, ucmd);
+}
+
+void PR1_GameClientRunCommand(void)
+{
+	PR_ExecuteProgram(mod_RunClientCommand);
+}
+
 //=============================================================================
 
 qbool PR1_ClientSay(int isTeamSay, char *message)

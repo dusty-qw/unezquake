@@ -312,20 +312,26 @@ void PR2_GameClientPostThink(int spec)
 //===========================================================================
 void PR2_SetClientInput(const usercmd_t *ucmd, int sequence)
 {
-	if (sv_vm) {
+	if (!sv_vm) {
+		PR1_SetClientInput(ucmd, sequence);
+	}
+	else {
 		PR_CommandToInput(ucmd, sequence, &sv_player->xv.input);
 	}
 }
 
 qbool PR2_HasClientRunCommand(void)
 {
-	return sv_vm && sv.mod_runs_commands;
+	return sv_vm ? sv.mod_runs_commands : PR1_HasClientRunCommand();
 }
 
 void PR2_GameClientRunCommand(int spec, int sequence)
 {
 	if (sv_vm) {
 		VM_Call(sv_vm, 2, GAME_CLIENT_RUNCOMMAND, spec, sequence, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+	}
+	else {
+		PR1_GameClientRunCommand();
 	}
 }
 
