@@ -133,6 +133,7 @@ cvar_t cl_mvhudvertical                    = {"cl_mvhudvertical", "0"};
 cvar_t cl_mvhudflip                        = {"cl_mvhudflip", "0"};
 cvar_t cl_mvhudpos                         = {"cl_mvhudpos", "bottom center"};
 cvar_t cl_mvinset                          = {"cl_mvinset", "0"};
+cvar_t cl_mvsidebyside                     = {"cl_mvsidebyside", "0"}; // two views side by side instead of stacked
 cvar_t cl_mvinsetcrosshair                 = {"cl_mvinsetcrosshair", "1"};
 cvar_t cl_mvinsethud                       = {"cl_mvinsethud", "1"};
 cvar_t cl_mvinset_offset_x                 = {"cl_mvinset_offset_x", "0"};
@@ -592,7 +593,11 @@ static void MYgluPerspective(double fovy, double aspect, double zNear, double zF
 	xmin = ymin * aspect;
 	xmax = ymax * aspect;
 
-	if (cl_multiview.value == 2 && !cl_mvinset.value && cls.mvdplayback) {
+	if (cl_multiview.value == 2 && !cl_mvinset.value && cls.mvdplayback && cl_mvsidebyside.integer) {
+		// half-width viewport: keep the vertical fov (gun stays in view), narrow the horizontal
+		R_Frustum(xmin * 0.5, xmax * 0.5, ymin, ymax, zNear, zFar);
+	}
+	else if (cl_multiview.value == 2 && !cl_mvinset.value && cls.mvdplayback) {
 		R_Frustum(xmin, xmax, ymin + (ymax - ymin)*0.25, ymax - (ymax - ymin)*0.25, zNear, zFar);
 	}
 	else if (CL_MultiviewActiveViews() == 3) {
@@ -633,6 +638,15 @@ void R_SetViewports(int glx, int x, int gly, int y2, int w, int h, float max)
 		}
 		else {
 			Com_Printf("ERROR!\n");
+		}
+		return;
+	}
+	else if (max == 2 && !cl_mvinset.value && cl_mvsidebyside.integer) {
+		if (CL_MultiviewCurrentView() == 2) {
+			R_Viewport(0, 0, w / 2 - 1, h);
+		}
+		else {
+			R_Viewport(w / 2, 0, w / 2, h);
 		}
 		return;
 	}
@@ -896,6 +910,7 @@ void R_Init(void)
 	Cvar_Register(&cl_mvhudpos);
 	cl_mvhudpos.OnChange = SCR_OnChangeMVHudPos;
 	Cvar_Register(&cl_mvinset);
+	Cvar_Register(&cl_mvsidebyside);
 	Cvar_Register(&cl_mvinsetcrosshair);
 	Cvar_Register(&cl_mvinsethud);
 	Cvar_Register(&cl_mvinset_offset_x);

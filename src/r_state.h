@@ -31,6 +31,7 @@ typedef enum {
 	r_depthfunc_less,
 	r_depthfunc_equal,
 	r_depthfunc_lessorequal,
+	r_depthfunc_greater,
 	r_depthfunc_count
 } r_depthfunc_t;
 

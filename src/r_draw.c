@@ -1078,6 +1078,10 @@ void Draw_Crosshair (void)
 				Draw_Character(scr_vrect.x + scr_vrect.width / 2 - 4 + cl_crossx.value, scr_vrect.y + scr_vrect.height / 2 - 4 + cl_crossy.value, '+');
 			}
 		}
+		else if (CL_MultiviewActiveViews() == 2 && cl_mvsidebyside.integer && !cl_mvinset.integer) {
+			Draw_Character(vid.width / 4 - 4, vid.height / 2 - 2, '+');
+			Draw_Character(vid.width * 3 / 4 - 4, vid.height / 2 - 2, '+');
+		}
 		else if (CL_MultiviewActiveViews() == 2) {
 			Draw_Character(vid.width / 2 - 4, vid.height * 3 / 4 - 2, '+');
 			Draw_Character(vid.width / 2 - 4, vid.height / 4 - 2, '+');

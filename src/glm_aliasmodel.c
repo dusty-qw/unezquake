@@ -165,7 +165,9 @@ static void R_SetAliasModelUniforms(int mode)
 	extern cvar_t gl_outline_use_player_color, gl_outline_color_model, gl_outline_color_team, gl_outline_color_enemy;
 	float scale = RuleSets_ModelOutlineScale();
 	float *color_model, *color_enemy, *color_team;
-	int use_player_color = gl_outline_use_player_color.integer;
+	extern int MenuUI_ViewerActive(void);
+	// bit 2 tells the shader the demo viewer is open: vivid team colours through walls
+	int use_player_color = (gl_outline_use_player_color.integer ? 1 : 0) | (MenuUI_ViewerActive() ? 2 : 0);
 	color_model = GET_COLOR_VALUES(model);
 	color_enemy = gl_outline_color_enemy.string[0] ? GET_COLOR_VALUES(enemy) : color_model;
 	color_team  = gl_outline_color_team .string[0] ? GET_COLOR_VALUES(team)  : color_model;

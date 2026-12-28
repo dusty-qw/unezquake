@@ -23,6 +23,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #include "vx_stuff.h"
 #include "vx_tracker.h"
 #include "utils.h"
+#include "menu_ui_bridge.h"
 
 cvar_t cl_parsefrags = {"cl_parseFrags", "1"};
 cvar_t cl_showFragsMessages = {"con_fragmessages", "1"};
@@ -54,6 +55,7 @@ cvar_t cl_useimagesinfraglog = {"cl_useimagesinfraglog", "0"};
 #define WEAPON_CLASS_LG   "lg"
 
 void Update_FlagStatus(int player_num, char *team, qbool got_flag);
+void DemoViewer_AddKill(int killer, int victim, int weapon, int type);
 
 typedef enum msgtype_s {
 	mt_fragged,
@@ -645,6 +647,7 @@ foundmatch:
 			fragstats[i].totaldeaths++;
 			fragstats[i].wdeaths[fragmsg->wclass_index]++;
 			VX_TrackerDeath(i, fragmsg->wclass_index, fragstats[i].wdeaths[fragmsg->wclass_index]);
+			DemoViewer_AddKill(-1, i, fragmsg->wclass_index, MUI_KILL_DEATH);
 			VX_TrackerStreakEnd(i, i, fragstats[i].streak);
 			fragstats[i].streak=0;
 			break;
@@ -656,6 +659,7 @@ foundmatch:
 			fragstats[i].totaldeaths++;
 			fragstats[i].wsuicides[fragmsg->wclass_index]++;
 			VX_TrackerSuicide(i, fragmsg->wclass_index, fragstats[i].wsuicides[fragmsg->wclass_index]);
+			DemoViewer_AddKill(-1, i, fragmsg->wclass_index, MUI_KILL_SUICIDE);
 			VX_TrackerStreakEnd(i, i, fragstats[i].streak);
 			fragstats[i].streak=0;
 			break;
@@ -667,6 +671,7 @@ foundmatch:
 			killer = (fragmsg->type == mt_fragged) ? j : i;
 			victim = (fragmsg->type == mt_fragged) ? i : j;
 			CL_Cam_SetKiller(killer,victim);
+			DemoViewer_AddKill(killer, victim, fragmsg->wclass_index, MUI_KILL_FRAG);
 			fragstats[killer].kills[victim]++;
 			fragstats[killer].totalfrags++;
 			fragstats[killer].wkills[fragmsg->wclass_index]++;
@@ -698,6 +703,7 @@ foundmatch:
 			killer = (fragmsg->type == mt_tkilled) ? j : i;
 			victim = (fragmsg->type == mt_tkilled) ? i : j;
 			CL_Cam_SetKiller(killer,victim);
+			DemoViewer_AddKill(killer, victim, fragmsg->wclass_index, MUI_KILL_TEAMKILL);
 
 			fragstats[killer].teamkills[victim]++;
 			fragstats[killer].totalteamkills++;

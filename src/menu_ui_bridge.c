@@ -66,7 +66,7 @@ static qbool mui_classic_latched;
 //=============================================================================
 
 // Quake's charset has coloured/special glyphs in the upper half, the menus only want plain text.
-static void MUI_PlainText(char *dst, const char *src, size_t size)
+void MUI_PlainText(char *dst, const char *src, size_t size)
 {
 	size_t len = 0;
 
@@ -76,6 +76,17 @@ static void MUI_PlainText(char *dst, const char *src, size_t size)
 
 	for ( ; src && *src && len + 1 < size; src++) {
 		unsigned char c = (unsigned char)*src & 127;
+
+		// ezQuake colour codes: &cRGB and &r
+		if (src[0] == '&' && (src[1] == 'c' || src[1] == 'C') && isxdigit((unsigned char)src[2])
+			&& isxdigit((unsigned char)src[3]) && isxdigit((unsigned char)src[4])) {
+			src += 4;
+			continue;
+		}
+		if (src[0] == '&' && (src[1] == 'r' || src[1] == 'R')) {
+			src += 1;
+			continue;
+		}
 
 		if (c >= 0x12 && c <= 0x1b) {
 			c = '0' + (c - 0x12);
@@ -620,6 +631,78 @@ void MUI_Demos_Play(const char *subdir, const char *name)
 	Cbuf_AddText(va("playdemo \"%s\"\n", path));
 }
 
+// Any folder on the computer, by absolute path (demo page "Browse" mode).
+int MUI_Demos_ListPath(const char *path, mui_file_t *out, int max)
+{
+	dir_t dir;
+	int i, count = 0;
+
+	if (!path || !path[0]) {
+		return 0;
+	}
+	dir = Sys_listdir(path, ".*", SORT_BY_DATE);
+	for (i = 0; i < dir.numfiles && count < max; i++) {
+		file_t *f = &dir.files[i];
+
+		if (!f->isdir && !MUI_IsDemoFile(f->name)) {
+			continue;
+		}
+		if (f->isdir && f->name[0] == '.') {
+			continue;
+		}
+		strlcpy(out[count].name, f->name, sizeof(out[count].name));
+		out[count].size = f->size;
+		out[count].time = f->time;
+		out[count].is_dir = f->isdir;
+		count++;
+	}
+	return count;
+}
+
+void MUI_Demos_PlayPath(const char *file)
+{
+	if (file && file[0] && !strchr(file, '"') && !strchr(file, ';') && !strchr(file, '\n')) {
+		Cbuf_AddText(va("playdemo \"%s\"\n", file));
+	}
+}
+
+// Home folder and, on Windows, the drive letters ("CDE"), for the browse shortcuts.
+const char *MUI_Demos_Home(void)
+{
+	static char home[MAX_OSPATH];
+	const char *env = getenv("USERPROFILE");
+
+	if (!env || !env[0]) {
+		env = getenv("HOME");
+	}
+	char *p;
+
+	strlcpy(home, env ? env : "", sizeof(home));
+	for (p = home; *p; p++) {
+		if (*p == '\\') {
+			*p = '/';
+		}
+	}
+	return home;
+}
+
+const char *MUI_Demos_Drives(void)
+{
+	static char drives[27];
+	int n = 0;
+#ifdef _WIN32
+	DWORD mask = GetLogicalDrives();
+	int i;
+	for (i = 2; i < 26; i++) {   // skip A: and B:
+		if (mask & (1u << i)) {
+			drives[n++] = (char)('A' + i);
+		}
+	}
+#endif
+	drives[n] = 0;
+	return drives;
+}
+
 const char *MUI_ConfigsDir(void)
 {
 	static char dir[MAX_OSPATH];
@@ -1063,6 +1146,9 @@ void M_ClassicMenus_Init(void)
 	mui_classic_latched = true;
 }
 
+void DemoViewer_Init(void);
+void DemoViewer_Frame(void);
+
 void M_ImGui_Init(void)
 {
 	Cvar_SetCurrentGroup(CVAR_GROUP_MENU);
@@ -1071,6 +1157,8 @@ void M_ImGui_Init(void)
 	Cvar_Register(&menu_logo);
 	Cvar_Register(&menu_font);
 	Cvar_ResetCurrentGroup();
+
+	DemoViewer_Init();
 }
 
 qbool M_ClassicMenus(void)
@@ -1145,6 +1233,11 @@ static int M_ImGui_PageForState(m_state_t state)
 	}
 }
 
+int MUI_MenuOpen(void)
+{
+	return M_ImGui_IsOpen();
+}
+
 void M_ImGui_Frame(void)
 {
 	static int last_state = ca_disconnected;
@@ -1152,6 +1245,8 @@ void M_ImGui_Frame(void)
 	qbool offline = cls.state == ca_disconnected && !cls.demoplayback;
 	qbool started;
 	int page;
+
+	DemoViewer_Frame();
 
 	if (!M_ImGui_Enabled()) {
 		return;
@@ -1164,8 +1259,9 @@ void M_ImGui_Frame(void)
 
 	// A server was reached or a demo/QTV stream started (from the menus, the command line,
 	// the console, a qw:// url...): get out of the way. Failed attempts leave the menu as it was.
-	started = (cls.state >= ca_connected && last_state < ca_connected) || (cls.demoplayback && !last_demoplayback);
-	if (started && m_state == m_imgui) {
+	// (a demo rewind restarts the demo from scratch, that's not a new one)
+	started = (cls.state >= ca_connected && last_state < ca_connected && !cls.demorewinding) || (cls.demoplayback && !last_demoplayback);
+	if (started && m_state == m_imgui && MenuUI_CurrentPage() != MUI_PAGE_VIEWER) {
 		// A fallback page can be open over MenuQC. Close both so the module
 		// cannot take the keys back after the built-in page leaves.
 		MenuQC_Close(true);
@@ -1194,4 +1290,35 @@ void M_ImGui_Frame(void)
 	}
 
 	MenuUI_Render();
+}
+
+// HUD weapon icon (sb_weapons, so custom gfx follows the player's own HUD)
+extern mpic_t *sb_weapons[7][8];
+mpic_t *VX_TrackerWeaponPic(int weapon);
+unsigned int MUI_WeaponIcon(const char *shortname, int weapon_index, float uv[4], int *width, int *height)
+{
+	static const char *names[7] = { "sg", "ssg", "ng", "sng", "gl", "rl", "lg" };
+	int i;
+	mpic_t *pic;
+
+	if (!shortname) {
+		shortname = "";
+	}
+	// match the first word only: "rl Q" (quad) is still the rocket launcher
+	for (i = 0; i < 7; i++) {
+		size_t len = strlen(names[i]);
+		if (!strncasecmp(shortname, names[i], len) && (shortname[len] == 0 || shortname[len] == ' ')) {
+			break;
+		}
+	}
+	if (i == 7 || !(pic = sb_weapons[0][i]) || !R_TextureReferenceIsValid(pic->texnum)) {
+		// no HUD picture (telefrag, axe, discharge...): use the killfeed image
+		if (!(pic = VX_TrackerWeaponPic(weapon_index))) {
+			return 0;
+		}
+	}
+	uv[0] = pic->sl; uv[1] = pic->tl; uv[2] = pic->sh; uv[3] = pic->th;
+	*width = pic->width;
+	*height = pic->height;
+	return GL_TextureNameFromReference(pic->texnum);
 }

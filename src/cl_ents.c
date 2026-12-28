@@ -2081,6 +2081,10 @@ void CL_ParsePlayerinfo (void)
 				state->origin[i] = MSG_ReadCoord();
 			}
 		}
+		{
+			extern void DemoViewer_PlayerSample(int slot, const float *origin);
+			DemoViewer_PlayerSample(num, state->origin);   // heatmap
+		}
 
 		for (i = 0; i < 3; i++) 
 		{
@@ -3274,8 +3278,10 @@ static void CL_LinkPlayers(void)
 		if (state->messagenum != cl.parsecount)
 			continue;	// not present this frame
 		
-		// Hide player model if camera is inside it (demo playback only)
-		if (cls.demoplayback) {
+		// Hide player model if camera is inside it (demo playback only).
+		// Not in split screen: r_refdef.vieworg still holds the previous view's
+		// camera here, so it hid that view's player in this one.
+		if (cls.demoplayback && !CL_MultiviewEnabled()) {
 			vec3_t cam_dist;
 			float dist;
 			
@@ -3358,7 +3364,9 @@ static void CL_LinkPlayers(void)
 		ent.scale = state->scale / ((cls.fteprotocolextensions2 & FTE_PEXT2_REPLACEMENTDELTAS) ? 16.0f : 50.0f);
 #endif
 		// The player object never gets added.
-		if (j == cl.playernum) {
+		// in an MVD cl.playernum is a fixed fake slot (MAX_CLIENTS - 1) that can hold a
+		// real player, so skip this rule there; Cam_DrawPlayer hides the tracked player
+		if (j == cl.playernum && !cls.mvdplayback) {
 			// VULT CAMERAS
 			if (cameratype != C_NORMAL && !cl.spectator) {
 				ent.alpha = -1;
@@ -3535,8 +3543,10 @@ static void CL_LinkPlayers(void)
 				VectorSubtract(cent->lerp_origin, r_refdef.vieworg, diff);
 				distance = VectorLength(diff);
 
-				if(distance > gl_spec_xray_distance.value)
-					continue;
+				// past the xray distance: no silhouette, but still draw the model
+				// (the visibility trace can miss, skipping it hid visible players)
+				if (distance > gl_spec_xray_distance.value)
+					ent.renderfx &= ~RF_BEHINDWALL;
 				else
 					ent.renderfx |= RF_BEHINDWALL;
 			} else

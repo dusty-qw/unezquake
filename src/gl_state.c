@@ -133,11 +133,13 @@ static GLenum glDepthFunctions[] = {
 	GL_LESS,   // r_depthfunc_less,
 	GL_EQUAL,  // r_depthfunc_equal,
 	GL_LEQUAL, // r_depthfunc_lessorequal,
+	GL_GREATER, // r_depthfunc_greater,
 };
 static GLenum glReversedDepthFunctions[] = {
 	GL_GREATER, // inv(r_depthfunc_less)
 	GL_EQUAL,   // inv(r_depthfunc_equal)
-	GL_GEQUAL   // inv(r_depthfunc_lessorequal)
+	GL_GEQUAL,  // inv(r_depthfunc_lessorequal)
+	GL_LESS     // inv(r_depthfunc_greater)
 };
 static GLenum glCullFaceValues[] = {
 	GL_FRONT,  // r_cullface_front
@@ -209,11 +211,13 @@ static const char* txtDepthFunctions[] = {
 	"<", // r_depthfunc_less,
 	"=", // r_depthfunc_equal,
 	"<=", // r_depthfunc_lessorequal,
+	">", // r_depthfunc_greater,
 };
 static const char* txtReversedDepthFunctions[] = {
 	">", // r_depthfunc_less,
 	"=", // r_depthfunc_equal,
 	">=", // r_depthfunc_lessorequal,
+	"<", // r_depthfunc_greater,
 };
 static const char* txtCullFaceValues[] = {
 	"front", // r_cullface_front,
