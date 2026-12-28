@@ -195,7 +195,7 @@ extern cvar_t mvd_autotrack, mvd_moreinfo, mvd_status, cl_weaponpreselect, cl_we
 	cl_rollangle, cl_rollspeed, v_gunkick, v_kickpitch, v_kickroll, v_kicktime, v_viewheight, match_auto_sshot, match_auto_record, match_auto_logconsole,
 	r_fastturb, r_grenadetrail, cl_drawgun, r_viewmodelsize, r_viewmodeloffset, gl_outline, scr_clock, scr_gameclock, show_fps, rate, cl_c2sImpulseBackup,
 	name, team, skin, topcolor, bottomcolor, cl_teamtopcolor, cl_teambottomcolor, cl_teamquadskin, cl_teampentskin, cl_teambothskin, /*cl_enemytopcolor, cl_enemybottomcolor, */
-	cl_enemyquadskin, cl_enemypentskin, cl_enemybothskin, demo_dir, qizmo_dir, qwdtools_dir, cl_fakename, cl_fakename_suffix,
+	cl_enemyquadskin, cl_enemypentskin, cl_enemybothskin, demo_dir, qwdtools_dir, cl_fakename, cl_fakename_suffix,
 	cl_chatsound, con_sound_mm1_volume, con_sound_mm2_volume, con_sound_spec_volume, con_sound_other_volume, s_khz, s_desiredsamples,
 	scr_sshot_dir, log_dir, cl_nolerp, cl_confirmquit, log_readable, ignore_flood, ignore_flood_duration, con_timestamps, scr_consize, scr_conspeed, cl_chatmode, cl_chasecam,
 	enemyforceskins, teamforceskins, vid_vsync_lag_fix, cl_sayfilter_coloredtext, cl_sayfilter_sendboth,
@@ -203,8 +203,9 @@ extern cvar_t mvd_autotrack, mvd_moreinfo, mvd_status, cl_weaponpreselect, cl_we
 	menu_classic, cl_sessions, menu_news, menu_logo, menu_font, forceqmenu
 ;
 
+extern cvar_t demo_format;
 #ifdef _WIN32
-extern cvar_t demo_format, sys_highpriority, cl_window_caption, vid_flashonactivity;
+extern cvar_t sys_highpriority, cl_window_caption, vid_flashonactivity;
 void Sys_RegisterQWURLProtocol_f(void);
 #endif
 extern cvar_t scr_autoid, crosshairalpha, amf_hidenails, amf_hiderockets, gl_anisotropy, gl_lumatextures, gl_textureless, gl_colorlights, scr_conalpha, scr_conback, gl_clear, gl_powerupshells,
@@ -226,9 +227,11 @@ const char* cl_c2sImpulseBackup_enum[] = {
 const char* ignore_flood_enum[] = {
 	"Off", "0", "say/spec", "1", "say/say_team/spec", "2" };
 
-#ifdef _WIN32
-const char* demoformat_enum[] = { "QuakeWorld Demo", "qwd", "Qizmo compressed QWD", "qwz", "MultiViewDemo", "mvd" };
+const char* demoformat_enum[] = { "QuakeWorld Demo", "qwd", "QWZ compressed QWD", "qwz",
+#if defined(_WIN32) || defined(__linux__)
+	"MultiViewDemo", "mvd",
 #endif
+};
 
 const char* cl_chatmode_enum[] = {
 	"All Commands", "All Chat", "First Word" };
@@ -1264,9 +1267,7 @@ setting settmisc_arr[] = {
 	ADDSET_BOOL		("Auto Screenshot", match_auto_sshot),
 	ADDSET_ENUM 	("Screenshot Format", scr_sshot_format, scr_sshot_format_enum),
 	ADDSET_NAMED	("Auto Record Demo", match_auto_record, autorecord_enum),
-#ifdef _WIN32
 	ADDSET_ENUM     ("Demo Format", demo_format, demoformat_enum),
-#endif
 	ADDSET_NAMED	("Auto Log Match", match_auto_logconsole, autorecord_enum),
 	ADDSET_BOOL		("Log Readable", log_readable),
 
@@ -1285,7 +1286,6 @@ setting settmisc_arr[] = {
 	ADDSET_STRING   ("Screenshots Path", scr_sshot_dir),
 	ADDSET_STRING	("Demos Path", demo_dir),
 	ADDSET_STRING   ("Logs Path", log_dir),
-	ADDSET_STRING	("Qizmo Path", qizmo_dir),
 	ADDSET_STRING	("QWDTools Path", qwdtools_dir),
 #ifdef _WIN32
 	ADDSET_ACTION	("Set qw:// assoc.", Sys_RegisterQWURLProtocol_f,

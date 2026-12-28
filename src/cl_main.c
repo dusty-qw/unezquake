@@ -210,7 +210,6 @@ cvar_t	cl_chatsound = {"s_chat_custom", "1"};
 cvar_t	cl_confirmquit = {"cl_confirmquit", "0"}; // , CVAR_INIT
 cvar_t	cl_fakename = {"cl_fakename", ""};
 cvar_t	cl_fakename_suffix = {"cl_fakename_suffix", ": "};
-cvar_t	qizmo_dir = {"qizmo_dir", "qizmo", CVAR_NOTFROMSERVER};
 cvar_t	qwdtools_dir = {"qwdtools_dir", "qwdtools", CVAR_NOTFROMSERVER};
 void OnChangeColorForcing (cvar_t *var, char *value, qbool *cancel);
 void OnChangeDemoTeamplay (cvar_t *var, char *value, qbool *cancel);
@@ -2129,7 +2128,6 @@ static void CL_InitLocal(void)
 	Cvar_SetCurrentGroup(CVAR_GROUP_DEMO);
 	Cvar_Register(&cl_demospeed);
 	Cvar_Register(&cl_demoPingInterval);
-	Cvar_Register(&qizmo_dir);
 	Cvar_Register(&qwdtools_dir);
 	Cvar_Register(&demo_getpings);
 	Cvar_Register(&demo_autotrack);

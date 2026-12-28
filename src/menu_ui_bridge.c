@@ -546,7 +546,7 @@ void MUI_Browser_AddServer(const char *address)
 
 static qbool MUI_IsDemoFile(const char *name)
 {
-	static const char *extensions[] = { ".qwd", ".qwz", ".mvd", ".dem", ".mvd.gz", ".qwd.gz", ".dem.gz" };
+	static const char *extensions[] = { ".qwd", ".qwz", ".mvd", ".dem", ".mvd.gz", ".qwd.gz", ".qwz.gz", ".dem.gz" };
 	size_t len = strlen(name);
 	int i;
 

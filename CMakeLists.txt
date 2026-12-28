@@ -1180,6 +1180,13 @@ target_compile_definitions(unezquake PRIVATE
         IMGUI_DISABLE_DEFAULT_SHELL_FUNCTIONS
 )
 
+include(FetchContent)
+FetchContent_Declare(libqwz
+    GIT_REPOSITORY https://github.com/osm/libqwz.git
+    GIT_TAG v1.0.0
+)
+FetchContent_MakeAvailable(libqwz)
+
 target_link_libraries(unezquake PRIVATE
         $<$<BOOL:${RENDERER_MODERN_OPENGL}>:shaders_modern>
         $<$<BOOL:${RENDERER_CLASSIC_OPENGL}>:shaders_classic>
@@ -1187,6 +1194,7 @@ target_link_libraries(unezquake PRIVATE
         documentation
         emoticon_resources
         git_version
+        qwz
 
         ${CMAKE_DL_LIBS}
 
