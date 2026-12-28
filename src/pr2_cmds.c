@@ -65,6 +65,8 @@ static intptr_t EXT_globalstat(intptr_t *args);
 static intptr_t EXT_QCRequestArg(intptr_t *args);
 #endif
 static intptr_t EXT_SkipEntityPhysics(intptr_t *args);
+static intptr_t EXT_RunStandardPlayerPhysics(intptr_t *args);
+static intptr_t EXT_EnableRunClientCommand(intptr_t *args);
 static intptr_t EXT_MapExtFieldPtr(intptr_t *args);
 static intptr_t EXT_SetExtFieldPtr(intptr_t *args);
 static intptr_t EXT_GetExtFieldPtr(intptr_t *args);
@@ -88,6 +90,8 @@ struct
 	{"qcrequestarg",		EXT_QCRequestArg},
 #endif
 	{"SkipEntityPhysics",	EXT_SkipEntityPhysics},
+	{"runstandardplayerphysics",	EXT_RunStandardPlayerPhysics},
+	{"EnableRunClientCommand",	EXT_EnableRunClientCommand},
 };
 ext_syscall_t ext_syscall_tbl[256];
 
@@ -2184,6 +2188,31 @@ intptr_t EXT_SkipEntityPhysics(intptr_t *args)
 	return 0;
 }
 
+// Moves the entity by the command in its input_* extension fields.
+static intptr_t EXT_RunStandardPlayerPhysics(intptr_t *args)
+{
+	int entnum = (int)args[1];
+	edict_t *ent;
+	usercmd_t ucmd;
+	int msec;
+
+	if (entnum <= 0 || entnum >= sv.num_edicts) {
+		return 0;
+	}
+
+	ent = EDICT_NUM(entnum);
+	msec = PR_InputToCommand(&ent->xv.input, &ucmd);
+	SV_RunPlayerPhysics(ent, &ucmd, msec);
+	return 0;
+}
+
+// Turns GAME_CLIENT_RUNCOMMAND on or off, from the next client command and for this map.
+static intptr_t EXT_EnableRunClientCommand(intptr_t *args)
+{
+	sv.mod_runs_commands = (int)args[1] != 0;
+	return 0;
+}
+
 // To prevent mods from hardcoding field offsets which would cause engine incompatibilities.
 static uint32_t GetExtFieldCookie(void)
 {
@@ -2266,6 +2295,30 @@ static intptr_t EXT_MapExtFieldPtr(intptr_t *args)
 		if (!strcmp(key, "colormod"))
 		{
 			return offsetof(ext_entvars_t, colourmod) | GetExtFieldCookie();
+		}
+		if (!strcmp(key, "input_timelength"))
+		{
+			return offsetof(ext_entvars_t, input.timelength) | GetExtFieldCookie();
+		}
+		if (!strcmp(key, "input_angles"))
+		{
+			return offsetof(ext_entvars_t, input.angles) | GetExtFieldCookie();
+		}
+		if (!strcmp(key, "input_movevalues"))
+		{
+			return offsetof(ext_entvars_t, input.movevalues) | GetExtFieldCookie();
+		}
+		if (!strcmp(key, "input_buttons"))
+		{
+			return offsetof(ext_entvars_t, input.buttons) | GetExtFieldCookie();
+		}
+		if (!strcmp(key, "input_impulse"))
+		{
+			return offsetof(ext_entvars_t, input.impulse) | GetExtFieldCookie();
+		}
+		if (!strcmp(key, "input_sequence"))
+		{
+			return offsetof(ext_entvars_t, input.sequence) | GetExtFieldCookie();
 		}
 #ifdef SV_HAS_CSQC
 		if (!strcmp(key, "sendflags"))

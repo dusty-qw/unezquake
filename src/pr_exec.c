@@ -1360,6 +1360,36 @@ void PR1_GameClientPostThink(int spec)
 
 //=============================================================================
 
+#define MAX_INPUT_MSEC	1000	// the client moves by no more than this either
+
+void PR_CommandToInput(const usercmd_t *ucmd, int sequence, inputvars_t *input)
+{
+	input->timelength = ucmd->msec / 1000.0f;
+	VectorCopy(ucmd->angles, input->angles);
+	input->movevalues[0] = ucmd->forwardmove;
+	input->movevalues[1] = ucmd->sidemove;
+	input->movevalues[2] = ucmd->upmove;
+	input->buttons = ucmd->buttons;
+	input->impulse = ucmd->impulse;
+	input->sequence = sequence;
+}
+
+// returns the length of the command in msec, which can be more than ucmd->msec holds
+int PR_InputToCommand(const inputvars_t *input, usercmd_t *ucmd)
+{
+	memset(ucmd, 0, sizeof(*ucmd));
+	VectorCopy(input->angles, ucmd->angles);
+	ucmd->forwardmove = (short)boundf(-32768, input->movevalues[0], 32767);
+	ucmd->sidemove = (short)boundf(-32768, input->movevalues[1], 32767);
+	ucmd->upmove = (short)boundf(-32768, input->movevalues[2], 32767);
+	ucmd->buttons = (byte)boundf(0, input->buttons, 255);
+	ucmd->impulse = (byte)boundf(0, input->impulse, 255);
+
+	return Q_rint(boundf(0, input->timelength * 1000, MAX_INPUT_MSEC));
+}
+
+//=============================================================================
+
 qbool PR1_ClientSay(int isTeamSay, char *message)
 {
 	qbool ret = false;

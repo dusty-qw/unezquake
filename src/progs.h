@@ -65,10 +65,22 @@ typedef struct sv_edict_s
 	double		lastruntime;	// sv.time when SV_RunEntity was last called for this edict (Tonik)
 } sv_edict_t;
 
+// the input_* values of a client command
+typedef struct
+{
+	float	timelength;		// seconds
+	float	angles[3];
+	float	movevalues[3];	// forward, side, up
+	float	buttons;
+	float	impulse;
+	float	sequence;
+} inputvars_t;
+
 typedef struct
 {
 	float	alpha;			// 0 = opaque, 1 = opaque, 0 < x < 1 translucent
 	float	colourmod[3];	// r,g,b [0.0 .. 1.0], > 1 overbright
+	inputvars_t	input;		// a mod maps the members as input_timelength and so on
 #ifdef SV_HAS_CSQC
 	int		sendentity;		// Trigger GAME_CSQCSEND indirection
 	float	sendflags[3];	// QC vector SendFlags, 3 x 24 bits (cleared by SV_CleanupEnts)
@@ -183,6 +195,7 @@ extern int fofs_items2; // ZQ_ITEMS2 extension
 extern int fofs_vw_index;	// ZQ_VWEP
 extern int fofs_movement;
 extern int fofs_gravity, fofs_maxspeed;
+extern int fofs_pmove_flags;
 extern int fofs_hideentity;
 extern int fofs_trackent;
 extern int fofs_visibility;
@@ -203,6 +216,9 @@ extern int fofs_emiteffectnum;
 #define EdictFieldVector(ed, fieldoffset) ((eval_t *)((byte *)(ed)->v + (fieldoffset)))->vector
 
 void PR_RunError (char *error, ...);
+
+void PR_CommandToInput(const usercmd_t *ucmd, int sequence, inputvars_t *input);
+int PR_InputToCommand(const inputvars_t *input, usercmd_t *ucmd);
 
 void ED_PrintEdicts (void);
 void ED_PrintNum (int ent);
@@ -276,6 +292,9 @@ qbool PR1_ParseClientCmd(const char *text);
 	#define PR_GamePutClientInServer PR1_GamePutClientInServer
 	#define PR_GameClientPreThink PR1_GameClientPreThink
 	#define PR_GameClientPostThink PR1_GameClientPostThink
+	#define PR_HasClientRunCommand() (false)
+	#define PR_GameClientRunCommand(spec, sequence)
+	#define PR_SetClientInput(ucmd, sequence)
 	#define PR_ClientSay PR1_ClientSay
 	#define PR_PausedTic PR1_PausedTic
 	#define PR_ClientCmd PR1_ClientCmd
