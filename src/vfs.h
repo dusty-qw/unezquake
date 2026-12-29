@@ -109,10 +109,10 @@ extern searchpathfuncs_t packfilefuncs;
 //===========================
 #ifdef WITH_ZIP
 extern searchpathfuncs_t zipfilefuncs;
-void *FSZIP_LoadFromVFS(vfsfile_t *file, const char *desc, qbool (*accept)(const char *name, unsigned long size));
+void *FSZIP_LoadFromVFS(vfsfile_t *file, const char *desc, qbool (*accept)(const char *name, int64_t size));
 // Rebuilds the entry table in place. The caller must unlink the archive and
 // flush its filesystem index first. Open VFS streams remain valid.
-qbool FSZIP_RefreshFilter(void *handle, qbool (*accept)(const char *name, unsigned long size));
+qbool FSZIP_RefreshFilter(void *handle, qbool (*accept)(const char *name, int64_t size));
 #endif // WITH_ZIP
 
 //=====================
