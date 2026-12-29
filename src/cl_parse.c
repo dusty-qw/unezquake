@@ -2853,6 +2853,7 @@ void CL_ProcessServerInfo (void)
 	{
 		cl.gametime = 0;
 		cl.gamestarttime = Sys_DoubleTime();
+		cl.gamestartsequence = cls.netchan.incoming_sequence;
 
 		Inlay_GameStart();
 
