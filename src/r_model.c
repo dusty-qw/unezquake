@@ -317,16 +317,21 @@ static model_t *Mod_LoadModelEx(model_t *mod, qbool crash, qbool tolerant)
 	buf = NULL;
 	if (namelen >= 4 && (!strcmp(mod->name + namelen - 4, ".mdl") ||
 		(namelen >= 9 && mod->name[5] == 'b' && mod->name[6] == '_' && !strcmp(mod->name + namelen - 4, ".bsp")))) {
-		char newname[MAX_QPATH];
-		COM_StripExtension(mod->name, newname, sizeof(newname));
-		COM_DefaultExtension(newname, ".md3", sizeof(newname));
-		// A packaged replacement must not hide an installed original. Keep
-		// normal MD3 preference when both models come from the package.
-		if (FS_FileInMapPackage(newname) && !FS_FileInMapPackage(mod->name)) {
-			buf = (unsigned *)FS_LoadGameTempFile(mod->name, &filesize);
-		}
-		if (!buf) {
-			buf = (unsigned *)FS_LoadGameTempFile(newname, &filesize);
+		// MD3 skins are external textures, so classify the original model
+		// before deciding whether its replacement is allowed.
+		Mod_AddModelFlags(mod);
+		if (!RuleSets_DisallowExternalTexture(mod)) {
+			char newname[MAX_QPATH];
+			COM_StripExtension(mod->name, newname, sizeof(newname));
+			COM_DefaultExtension(newname, ".md3", sizeof(newname));
+			// A packaged replacement must not hide an installed original. Keep
+			// normal MD3 preference when both models come from the package.
+			if (FS_FileInMapPackage(newname) && !FS_FileInMapPackage(mod->name)) {
+				buf = (unsigned *)FS_LoadGameTempFile(mod->name, &filesize);
+			}
+			if (!buf) {
+				buf = (unsigned *)FS_LoadGameTempFile(newname, &filesize);
+			}
 		}
 	}
 
