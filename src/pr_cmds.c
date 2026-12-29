@@ -2686,7 +2686,7 @@ static void PF_runstandardplayerphysics(void)
 {
 	edict_t *ent = EDICT_NUM(G_EDICTNUM(OFS_PARM0));
 	usercmd_t ucmd;
-	int msec = PR1_GetClientInput(&ucmd);
+	int msec = PR_GetClientInput(&ucmd);
 
 	SV_RunPlayerPhysics(ent, &ucmd, msec);
 }

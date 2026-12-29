@@ -1362,51 +1362,75 @@ void PR1_GameClientPostThink(int spec)
 
 #define MAX_INPUT_MSEC	1000	// the client moves by no more than this either
 
-void PR_CommandToInput(const usercmd_t *ucmd, int sequence, inputvars_t *input)
+// where a client command is written to and read from
+static struct {
+	float *timelength; // seconds
+	float *angles;
+	float *movevalues; // forward, side, up
+	float *buttons;
+	float *impulse;
+	float *sequence;
+} client_input;
+
+static namedglobal_t named_globals[] = {
+	{ "input_timelength", ev_float, &client_input.timelength },
+	{ "input_angles", ev_vector, &client_input.angles },
+	{ "input_movevalues", ev_vector, &client_input.movevalues },
+	{ "input_buttons", ev_float, &client_input.buttons },
+	{ "input_impulse", ev_float, &client_input.impulse },
+	{ "input_sequence", ev_float, &client_input.sequence },
+};
+
+void PR_ClearNamedGlobals(void)
 {
-	input->timelength = ucmd->msec / 1000.0f;
-	VectorCopy(ucmd->angles, input->angles);
-	input->movevalues[0] = ucmd->forwardmove;
-	input->movevalues[1] = ucmd->sidemove;
-	input->movevalues[2] = ucmd->upmove;
-	input->buttons = ucmd->buttons;
-	input->impulse = ucmd->impulse;
-	input->sequence = sequence;
+	int i;
+
+	for (i = 0; i < ARRAY_LEN(named_globals); i++) {
+		VectorClear(named_globals[i].own);
+		*named_globals[i].pointer = named_globals[i].own;
+	}
+}
+
+namedglobal_t *PR_FindNamedGlobal(const char *name)
+{
+	int i;
+
+	for (i = 0; i < ARRAY_LEN(named_globals); i++) {
+		if (!strcmp(named_globals[i].name, name)) {
+			return &named_globals[i];
+		}
+	}
+
+	return NULL;
+}
+
+void PR_SetClientInput(const usercmd_t *ucmd, int sequence)
+{
+	*client_input.timelength = ucmd->msec / 1000.0f;
+	VectorCopy(ucmd->angles, client_input.angles);
+	client_input.movevalues[0] = ucmd->forwardmove;
+	client_input.movevalues[1] = ucmd->sidemove;
+	client_input.movevalues[2] = ucmd->upmove;
+	*client_input.buttons = ucmd->buttons;
+	*client_input.impulse = ucmd->impulse;
+	*client_input.sequence = sequence;
 }
 
 // returns the length of the command in msec, which can be more than ucmd->msec holds
-int PR_InputToCommand(const inputvars_t *input, usercmd_t *ucmd)
+int PR_GetClientInput(usercmd_t *ucmd)
 {
 	memset(ucmd, 0, sizeof(*ucmd));
-	VectorCopy(input->angles, ucmd->angles);
-	ucmd->forwardmove = (short)boundf(-32768, input->movevalues[0], 32767);
-	ucmd->sidemove = (short)boundf(-32768, input->movevalues[1], 32767);
-	ucmd->upmove = (short)boundf(-32768, input->movevalues[2], 32767);
-	ucmd->buttons = (byte)boundf(0, input->buttons, 255);
-	ucmd->impulse = (byte)boundf(0, input->impulse, 255);
+	VectorCopy(client_input.angles, ucmd->angles);
+	ucmd->forwardmove = (short)boundf(-32768, client_input.movevalues[0], 32767);
+	ucmd->sidemove = (short)boundf(-32768, client_input.movevalues[1], 32767);
+	ucmd->upmove = (short)boundf(-32768, client_input.movevalues[2], 32767);
+	ucmd->buttons = (byte)boundf(0, *client_input.buttons, 255);
+	ucmd->impulse = (byte)boundf(0, *client_input.impulse, 255);
 
-	return Q_rint(boundf(0, input->timelength * 1000, MAX_INPUT_MSEC));
+	return Q_rint(boundf(0, *client_input.timelength * 1000, MAX_INPUT_MSEC));
 }
 
-// the input_* globals of the progs
-static struct {
-	char *name;
-	etype_t type;
-	size_t value; // offset in inputvars_t
-	int global;   // offset in pr_globals, 0 when the progs does not have it
-} input_globals[] = {
-	{ "input_timelength", ev_float, offsetof(inputvars_t, timelength), 0 },
-	{ "input_angles", ev_vector, offsetof(inputvars_t, angles), 0 },
-	{ "input_movevalues", ev_vector, offsetof(inputvars_t, movevalues), 0 },
-	{ "input_buttons", ev_float, offsetof(inputvars_t, buttons), 0 },
-	{ "input_impulse", ev_float, offsetof(inputvars_t, impulse), 0 },
-	{ "input_sequence", ev_float, offsetof(inputvars_t, sequence), 0 },
-};
-
-// keeps the values the progs has no global for
-static inputvars_t progs_input;
-
-void PR1_FindInputGlobals(void)
+void PR1_FindNamedGlobals(void)
 {
 	extern ddef_t *ED_FindGlobal(char *name);
 	ddef_t *def;
@@ -1416,38 +1440,12 @@ void PR1_FindInputGlobals(void)
 		return;
 	}
 
-	memset(&progs_input, 0, sizeof(progs_input));
-	for (i = 0; i < ARRAY_LEN(input_globals); i++) {
-		def = ED_FindGlobal(input_globals[i].name);
-		input_globals[i].global = (def && (def->type & ~DEF_SAVEGLOBAL) == input_globals[i].type) ? def->ofs : 0;
-	}
-}
-
-static void PR1_CopyInputGlobals(qbool to_progs)
-{
-	int i;
-
-	for (i = 0; i < ARRAY_LEN(input_globals); i++) {
-		float *global = &pr_globals[input_globals[i].global];
-		float *value = (float *)((byte *)&progs_input + input_globals[i].value);
-		size_t size = input_globals[i].type == ev_vector ? sizeof(vec3_t) : sizeof(float);
-
-		if (input_globals[i].global) {
-			memcpy(to_progs ? global : value, to_progs ? value : global, size);
+	for (i = 0; i < ARRAY_LEN(named_globals); i++) {
+		def = ED_FindGlobal(named_globals[i].name);
+		if (def && (def->type & ~DEF_SAVEGLOBAL) == named_globals[i].type) {
+			*named_globals[i].pointer = &pr_globals[def->ofs];
 		}
 	}
-}
-
-void PR1_SetClientInput(const usercmd_t *ucmd, int sequence)
-{
-	PR_CommandToInput(ucmd, sequence, &progs_input);
-	PR1_CopyInputGlobals(true);
-}
-
-int PR1_GetClientInput(usercmd_t *ucmd)
-{
-	PR1_CopyInputGlobals(false);
-	return PR_InputToCommand(&progs_input, ucmd);
 }
 
 void PR1_GameClientRunCommand(void)

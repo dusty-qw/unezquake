@@ -245,11 +245,11 @@ typedef enum
 	GAME_CLIENT_RUNCOMMAND = 202,	// ( int isSpectator, int sequence );
 								// self=client, once per command, only for a mod that has enabled
 								//   it with EnableRunClientCommand. The command is in the entity's
-								//   usual fields and in its input_* extension fields
-								//   (MapExtFieldPtr), and PreThink and think have run (not for a
+								//   usual fields and in the input_* globals the mod has mapped with
+								//   map_global, and PreThink and think have run (not for a
 								//   spectator). The engine does not move the client: the mod does,
 								//   normally by calling runstandardplayerphysics(self), which moves
-								//   self by its input_* fields as the mod left them. sequence is 0
+								//   self by the input_* globals as the mod left them. sequence is 0
 								//   for bots.
 								//   A command run again for a lost packet has the sequence of the
 								//   command before it, and no buttons or impulse.

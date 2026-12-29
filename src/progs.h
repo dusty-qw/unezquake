@@ -65,22 +65,10 @@ typedef struct sv_edict_s
 	double		lastruntime;	// sv.time when SV_RunEntity was last called for this edict (Tonik)
 } sv_edict_t;
 
-// the input_* values of a client command
-typedef struct
-{
-	float	timelength;		// seconds
-	float	angles[3];
-	float	movevalues[3];	// forward, side, up
-	float	buttons;
-	float	impulse;
-	float	sequence;
-} inputvars_t;
-
 typedef struct
 {
 	float	alpha;			// 0 = opaque, 1 = opaque, 0 < x < 1 translucent
 	float	colourmod[3];	// r,g,b [0.0 .. 1.0], > 1 overbright
-	inputvars_t	input;		// a mod maps the members as input_timelength and so on
 #ifdef SV_HAS_CSQC
 	int		sendentity;		// Trigger GAME_CSQCSEND indirection
 	float	sendflags[3];	// QC vector SendFlags, 3 x 24 bits (cleared by SV_CleanupEnts)
@@ -218,8 +206,19 @@ extern int fofs_emiteffectnum;
 
 void PR_RunError (char *error, ...);
 
-void PR_CommandToInput(const usercmd_t *ucmd, int sequence, inputvars_t *input);
-int PR_InputToCommand(const inputvars_t *input, usercmd_t *ucmd);
+// a global the server shares with the mod by name
+typedef struct
+{
+	char	*name;
+	etype_t	type;		// ev_float or ev_vector
+	float	**pointer;	// where the server keeps the address of the global
+	vec3_t	own;		// what it points to while the mod does not have the global
+} namedglobal_t;
+
+void PR_ClearNamedGlobals(void);
+namedglobal_t *PR_FindNamedGlobal(const char *name);
+void PR_SetClientInput(const usercmd_t *ucmd, int sequence);
+int PR_GetClientInput(usercmd_t *ucmd);
 
 void ED_PrintEdicts (void);
 void ED_PrintNum (int ent);
@@ -257,9 +256,7 @@ void PR1_GameClientConnect(int spec);
 void PR1_GamePutClientInServer(int spec);
 void PR1_GameClientPreThink(int spec);
 void PR1_GameClientPostThink(int spec);
-void PR1_FindInputGlobals(void);
-void PR1_SetClientInput(const usercmd_t *ucmd, int sequence);
-int PR1_GetClientInput(usercmd_t *ucmd);
+void PR1_FindNamedGlobals(void);
 void PR1_GameClientRunCommand(void);
 qbool PR1_ClientSay(int isTeamSay, char *message);
 void PR1_PausedTic(float duration);
@@ -300,7 +297,6 @@ qbool PR1_ParseClientCmd(const char *text);
 	#define PR_GameClientPostThink PR1_GameClientPostThink
 	#define PR_HasClientRunCommand PR1_HasClientRunCommand
 	#define PR_GameClientRunCommand(spec, sequence) PR1_GameClientRunCommand()
-	#define PR_SetClientInput PR1_SetClientInput
 	#define PR_ClientSay PR1_ClientSay
 	#define PR_PausedTic PR1_PausedTic
 	#define PR_ClientCmd PR1_ClientCmd

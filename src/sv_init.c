@@ -354,6 +354,7 @@ void SV_ShutdownGame(void)
 		PR_GameShutDown();
 	}
 	PR_UnLoadProgs();
+	PR_ClearNamedGlobals();
 
 	if (sv.edicts)
 	{
@@ -630,7 +631,7 @@ void SV_SpawnServer(char *mapname, qbool devmap, char* entityfile, qbool loading
 	GE_PausedTic = ED_FindFunctionOffset ("GE_PausedTic");
 	GE_ShouldPause = ED_FindFunctionOffset ("GE_ShouldPause");
 	mod_RunClientCommand = ED_FindFunctionOffset ("SV_RunClientCommand");
-	PR1_FindInputGlobals ();
+	PR1_FindNamedGlobals ();
 
 	// fill sv.mapname and sv.modelname with new map name
 	strlcpy (sv.mapname, mapname, sizeof(sv.mapname));

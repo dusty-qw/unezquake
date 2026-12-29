@@ -67,6 +67,7 @@ static intptr_t EXT_QCRequestArg(intptr_t *args);
 static intptr_t EXT_SkipEntityPhysics(intptr_t *args);
 static intptr_t EXT_RunStandardPlayerPhysics(intptr_t *args);
 static intptr_t EXT_EnableRunClientCommand(intptr_t *args);
+static intptr_t EXT_MapGlobal(intptr_t *args);
 static intptr_t EXT_MapExtFieldPtr(intptr_t *args);
 static intptr_t EXT_SetExtFieldPtr(intptr_t *args);
 static intptr_t EXT_GetExtFieldPtr(intptr_t *args);
@@ -92,6 +93,7 @@ struct
 	{"SkipEntityPhysics",	EXT_SkipEntityPhysics},
 	{"runstandardplayerphysics",	EXT_RunStandardPlayerPhysics},
 	{"EnableRunClientCommand",	EXT_EnableRunClientCommand},
+	{"map_global",		EXT_MapGlobal},
 };
 ext_syscall_t ext_syscall_tbl[256];
 
@@ -2188,11 +2190,10 @@ intptr_t EXT_SkipEntityPhysics(intptr_t *args)
 	return 0;
 }
 
-// Moves the entity by the command in its input_* extension fields.
+// Moves the entity by the command in the input_* globals.
 static intptr_t EXT_RunStandardPlayerPhysics(intptr_t *args)
 {
 	int entnum = (int)args[1];
-	edict_t *ent;
 	usercmd_t ucmd;
 	int msec;
 
@@ -2200,9 +2201,8 @@ static intptr_t EXT_RunStandardPlayerPhysics(intptr_t *args)
 		return 0;
 	}
 
-	ent = EDICT_NUM(entnum);
-	msec = PR_InputToCommand(&ent->xv.input, &ucmd);
-	SV_RunPlayerPhysics(ent, &ucmd, msec);
+	msec = PR_GetClientInput(&ucmd);
+	SV_RunPlayerPhysics(EDICT_NUM(entnum), &ucmd, msec);
 	return 0;
 }
 
@@ -2211,6 +2211,34 @@ static intptr_t EXT_EnableRunClientCommand(intptr_t *args)
 {
 	sv.mod_runs_commands = (int)args[1] != 0;
 	return 0;
+}
+
+// map_global(name, type, address): tells the server where the mod keeps a global.
+// Returns 1, 0 for a name the server does not know, -1 when refused.
+static intptr_t EXT_MapGlobal(intptr_t *args)
+{
+	const char *name = VM_ArgPtr(args[1]);
+	namedglobal_t *global = name ? PR_FindNamedGlobal(name) : NULL;
+	int type = (int)args[2];
+	size_t size;
+
+	if (!global) {
+		return 0;
+	}
+
+	if (type != (global->type == ev_vector ? F_VECTOR : F_FLOAT)) {
+		Con_Printf("map_global: wrong type for %s\n", name);
+		return -1;
+	}
+
+	size = global->type == ev_vector ? sizeof(vec3_t) : sizeof(float);
+	if (!args[3] || (args[3] & (sizeof(float) - 1)) || (sv_vm->type != VMI_NATIVE && (unsigned int)args[3] > sv_vm->dataMask - size)) {
+		Con_Printf("map_global: bad address for %s\n", name);
+		return -1;
+	}
+
+	*global->pointer = VM_ArgPtr(args[3]);
+	return 1;
 }
 
 // To prevent mods from hardcoding field offsets which would cause engine incompatibilities.
@@ -2295,30 +2323,6 @@ static intptr_t EXT_MapExtFieldPtr(intptr_t *args)
 		if (!strcmp(key, "colormod"))
 		{
 			return offsetof(ext_entvars_t, colourmod) | GetExtFieldCookie();
-		}
-		if (!strcmp(key, "input_timelength"))
-		{
-			return offsetof(ext_entvars_t, input.timelength) | GetExtFieldCookie();
-		}
-		if (!strcmp(key, "input_angles"))
-		{
-			return offsetof(ext_entvars_t, input.angles) | GetExtFieldCookie();
-		}
-		if (!strcmp(key, "input_movevalues"))
-		{
-			return offsetof(ext_entvars_t, input.movevalues) | GetExtFieldCookie();
-		}
-		if (!strcmp(key, "input_buttons"))
-		{
-			return offsetof(ext_entvars_t, input.buttons) | GetExtFieldCookie();
-		}
-		if (!strcmp(key, "input_impulse"))
-		{
-			return offsetof(ext_entvars_t, input.impulse) | GetExtFieldCookie();
-		}
-		if (!strcmp(key, "input_sequence"))
-		{
-			return offsetof(ext_entvars_t, input.sequence) | GetExtFieldCookie();
 		}
 #ifdef SV_HAS_CSQC
 		if (!strcmp(key, "sendflags"))
