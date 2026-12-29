@@ -2940,6 +2940,7 @@ void CL_AutoRecord_SaveMatch(void)
 	char tempname[MAX_PATH], fullsavedname[MAX_PATH];
 	const char *savedname;
 	FILE *file;
+	int error;
 
 	// The auto recorded demo hasn't finished recording, can't do this yet.
 	if (temp_demo_state == TEMP_DEMO_NONE)
@@ -2955,9 +2956,9 @@ void CL_AutoRecord_SaveMatch(void)
 	// Try opening the temp file to make sure we can read it.
 	file = Sys_FOpenRegular(tempname);
 	if (!file) {
-		int error = errno;
 		char tempdir[MAX_PATH];
 		sys_dir_t *dir;
+		error = errno;
 
 		// A disconnected volume can also cause ENOENT. Keep the retry in that case.
 		if (error == ENOENT &&
@@ -2979,12 +2980,13 @@ void CL_AutoRecord_SaveMatch(void)
 		goto save_failed;
 	}
 
-	// Move the temp file to the final location.
-	if (rename(tempname, fullsavedname)) {
+	// Filename probes can miss unreadable files or race another recording.
+	// Keep both demos if the destination already exists.
+	if ((error = Sys_RenameNoReplace(tempname, fullsavedname))) {
 		// Failed to move, make sure the path exists and try again.
 		FS_CreatePath(fullsavedname);
-		if (rename(tempname, fullsavedname)) {
-			Com_Printf("Could not save %s: %s\n", fullsavedname, strerror(errno));
+		if ((error = Sys_RenameNoReplace(tempname, fullsavedname))) {
+			Com_Printf("Could not save %s: %s\n", fullsavedname, strerror(error));
 			goto save_failed;
 		}
 	}
