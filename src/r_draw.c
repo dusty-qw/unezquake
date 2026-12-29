@@ -48,8 +48,11 @@ void GLC_DrawDisc(void);
 extern cvar_t crosshair, cl_crossx, cl_crossy, crosshaircolor, crosshairsize;
 extern cvar_t con_shift, hud_faderankings;
 
+enum { CONBACK_PICTURE, CONBACK_MAP_ON_LOAD, CONBACK_MAP_ALWAYS, CONBACK_SOLID };
+
 cvar_t	scr_conalpha		= {"scr_conalpha", "0.8"};
 cvar_t	scr_conback			= {"scr_conback", "1"};
+cvar_t	scr_concolor		= {"scr_concolor", "0 0 0", CVAR_COLOR};
 void OnChange_scr_conpicture(cvar_t *, char *, qbool *);
 cvar_t  scr_conpicture      = {"scr_conpicture", "conback", 0, OnChange_scr_conpicture};
 cvar_t	scr_menualpha		= {"scr_menualpha", "0.7"};
@@ -482,6 +485,12 @@ void OnChange_scr_conpicture(cvar_t *v, char *s, qbool *cancel)
 {
 	mpic_t *pic_24bit;
 
+	if (scr_conback.value == CONBACK_SOLID) {
+		// Defer picture changes until an image background is requested.
+		R_TextureReferenceInvalidate(conback.texnum);
+		return;
+	}
+
 	if (!s[0])
 		return;
 
@@ -893,6 +902,7 @@ void Draw_Init (void)
 		Cvar_SetCurrentGroup(CVAR_GROUP_CONSOLE);
 		Cvar_Register(&scr_conalpha);
 		Cvar_Register(&scr_conback);
+		Cvar_Register(&scr_concolor);
 		Cvar_Register(&scr_conpicture);
 		Cvar_Register(&r_smoothtext);
 
@@ -1631,6 +1641,7 @@ static void Draw_DeleteOldLevelshot(mpic_t* pic)
 
 void Draw_ClearConback(void)
 {
+	R_TextureReferenceInvalidate(conback.texnum);
 	last_lvlshot = NULL;
 	last_mapname[0] = 0;
 }
@@ -1712,8 +1723,13 @@ void Draw_MapVote(float x, float y, int width, int height, float alpha_override)
 
     if (lvlshot)
         Draw_FitPicAlphaCenter(x, y, width, height, lvlshot, alpha);
-    else
+    else {
+        // Solid console mode leaves the map-vote fallback unloaded.
+        if (!R_TextureReferenceIsValid(conback.texnum)) {
+            Draw_LoadConback(scr_conpicture.string);
+        }
         Draw_FitPicAlphaCenter(x, y, width, height, &conback, alpha);
+    }
 }
 
 void Draw_InitConback(void)
@@ -1723,18 +1739,30 @@ void Draw_InitConback(void)
 	Draw_DeleteOldLevelshot(last_lvlshot);
 	Draw_ClearConback();
 
-	Draw_LoadConback(scr_conpicture.string);
+	if (scr_conback.value != CONBACK_SOLID) {
+		Draw_LoadConback(scr_conpicture.string);
+	}
 }
 
 void Draw_ConsoleBackground(int lines)
 {
 	mpic_t *lvlshot = NULL;
-	float alpha = (SCR_NEED_CONSOLE_BACKGROUND ? 1 : bound(0, scr_conalpha.value, 1)) * overall_alpha;
+	float alpha = SCR_NEED_CONSOLE_BACKGROUND ? 1 : bound(0, scr_conalpha.value, 1);
+	int y = lines - vid.height + (cls.state == ca_active ? (int)con_shift.value : 0);
 
-	if (host_mapname.string[0]											// We have mapname.
-		 && (    scr_conback.value == 2									// Always per level conback.
-			 || (scr_conback.value == 1 && SCR_NEED_CONSOLE_BACKGROUND) // Only at load time.
-			))
+	if (scr_conback.value == CONBACK_SOLID) {
+		const byte *rgb = scr_concolor.color;
+
+		Draw_AlphaFillRGB(0, y, vid.width, vid.height, RGBA_TO_COLOR(rgb[0], rgb[1], rgb[2], (byte)(alpha * 255)));
+		return;
+	}
+
+	if (!R_TextureReferenceIsValid(conback.texnum)) {
+		Draw_LoadConback(scr_conpicture.string);
+	}
+
+	if (host_mapname.string[0] && (scr_conback.value == CONBACK_MAP_ALWAYS ||
+	    (scr_conback.value == CONBACK_MAP_ON_LOAD && SCR_NEED_CONSOLE_BACKGROUND)))
 	{
 		// Here we limit call Draw_CachePicSafe() once per level,
 		// because if image not found Draw_CachePicSafe() will try open image again each frame, that cause HDD lag.
@@ -1759,9 +1787,7 @@ void Draw_ConsoleBackground(int lines)
 	}
 
 	if (alpha) {
-		int con_shift_value = cls.state == ca_active ? con_shift.value : 0;
-
-		Draw_AlphaPic(0, (lines - vid.height) + con_shift_value, lvlshot ? lvlshot : &conback, alpha);
+		Draw_AlphaPic(0, y, lvlshot ? lvlshot : &conback, alpha * overall_alpha);
 	}
 }
 
