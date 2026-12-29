@@ -2151,7 +2151,7 @@ static void VID_SDL_Init(void)
 	}
 }
 
-static void VID_SwapBuffers (void)
+static void VID_SwapBuffersPlatform(void)
 {
 #ifdef _WIN32
 	if (CL_SessionIsWorker()) {
@@ -2217,13 +2217,14 @@ void VID_SessionActivate(void)
 	r_swapInterval.modified = true;
 }
 
-static void VID_SwapBuffersWithVsyncFix(void)
+// Measure every presentation, including native session swaps that return early.
+static void VID_SwapBuffers(void)
 {
 	double time_before_swap;
 
 	time_before_swap = Sys_DoubleTime();
 
-	VID_SwapBuffers();
+	VID_SwapBuffersPlatform();
 
 	vid_last_swap_time = Sys_DoubleTime();
 	vid_vsync_lag = vid_last_swap_time - time_before_swap;
@@ -2281,12 +2282,7 @@ void R_EndRendering(void)
     }
 
 	if (CL_SessionIsActive() && (!scr_skipupdate || block_drawing)) {
-		if (vid_vsync_lag_fix.integer > 0) {
-			VID_SwapBuffersWithVsyncFix();
-		}
-		else {
-			VID_SwapBuffers(); 
-		}
+		VID_SwapBuffers();
 	}
 
 	buffers.EndFrame();
