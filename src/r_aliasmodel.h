@@ -43,7 +43,6 @@ void R_StateBeginDrawAliasModel(const entity_t* e, aliashdr_t* paliashdr);
 qbool R_PointInsideModelBounds(entity_t* ent, vec3_t point);
 
 // gl_mesh.c
-void R_AliasModelPopulateVBO(model_t* mod, vbo_model_vert_t* aliasModelBuffer, int position);
 void R_CreateAliasModelVBO(void);
 
 void GLC_StateBeginAliasPowerupShell(qbool weapon);
