@@ -1729,7 +1729,7 @@ static void CL_SprayPlayRejectSound(void)
 	sfx_t *sfx = CL_SprayResolveSound(&cl_spray_reject_sound, &cl_spray_reject_sfx, cl_spray_reject_sfx_name);
 
 	if (sfx) {
-		S_StartSound(cl.playernum + 1, -1, sfx, vec3_origin, 1, 0);
+		S_StartSoundFlags(cl.playernum + 1, -1, sfx, vec3_origin, 1, 0, CHANNEL_FLAG_ANYCHANNEL);
 	}
 }
 
