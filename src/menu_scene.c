@@ -150,6 +150,7 @@ static qbool MenuScene_FindMap(char *path, size_t path_size)
 static const char *MenuScene_ParseEntity(const char *data, scene_entity_t *ent)
 {
 	char key[64];
+	char value[MAX_ENTITY_VALUE + 1];
 
 	memset(ent, 0, sizeof(*ent));
 
@@ -168,29 +169,29 @@ static const char *MenuScene_ParseEntity(const char *data, scene_entity_t *ent)
 		}
 		strlcpy(key, com_token, sizeof(key));
 
-		data = COM_Parse(data);
+		data = COM_ParseEntityValue(data, value, false);
 		if (!data) {
 			return NULL;
 		}
 
 		if (!strcmp(key, "classname")) {
-			strlcpy(ent->classname, com_token, sizeof(ent->classname));
+			strlcpy(ent->classname, value, sizeof(ent->classname));
 		}
 		else if (!strcmp(key, "model")) {
-			strlcpy(ent->model, com_token, sizeof(ent->model));
+			strlcpy(ent->model, value, sizeof(ent->model));
 		}
 		else if (!strcmp(key, "origin")) {
-			sscanf(com_token, "%f %f %f", &ent->origin[0], &ent->origin[1], &ent->origin[2]);
+			sscanf(value, "%f %f %f", &ent->origin[0], &ent->origin[1], &ent->origin[2]);
 		}
 		else if (!strcmp(key, "angle")) {
-			ent->angles[YAW] = atof(com_token);
+			ent->angles[YAW] = atof(value);
 		}
 		else if (!strcmp(key, "mangle")) {
-			sscanf(com_token, "%f %f %f", &ent->angles[PITCH], &ent->angles[YAW], &ent->angles[ROLL]);
+			sscanf(value, "%f %f %f", &ent->angles[PITCH], &ent->angles[YAW], &ent->angles[ROLL]);
 			ent->has_mangle = true;
 		}
 		else if (!strcmp(key, "spawnflags")) {
-			ent->spawnflags = atoi(com_token);
+			ent->spawnflags = atoi(value);
 		}
 	}
 }
