@@ -26,6 +26,7 @@ void MenuQC_RendererRestarted(const char *description); // Menu_RendererRestarte
 qbool MenuQC_Available(void); // a healthy module is loaded, even when it has released input
 qbool MenuQC_Linked(void); // owns the menu, including under a console or built-in page
 qbool MenuQC_Running(void); // inside a call of the module
+qbool MenuQC_TakeKeyPress(void); // the module is told of a key or click, true once for each
 // True while the module runs anything but m_draw: its 2D draws do nothing then.
 qbool MenuQC_DrawBlocked(void);
 
