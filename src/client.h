@@ -759,6 +759,7 @@ typedef struct {
 
 	cmodel_t	*clipmodels[MAX_MODELS];
 	cmodel_t	*external_clipmodels[MAX_MODELS]; // Only solid when specified by RD.
+	struct cl_external_clipmodel_s *external_clipmodel_cache; // map-lifetime hulls retained across slot reuse
 	unsigned	map_checksum2;
 
 	static_sound_t	static_sounds[MAX_STATIC_SOUNDS];
@@ -1146,6 +1147,7 @@ void CL_EZCSQC_InitializeEntities(void);
 void CL_EZCSQC_PrepareParticleFrame(void);
 #endif
 void CL_ParseFTEPrecache(void);
+void CL_PrecacheModelCollision(int index); // fills unloaded collision slots for a server model
 void CL_NewTranslation (int slot);
 qbool CL_Download_ValidateFilename(const char *filename);
 qbool CL_CheckOrDownloadFile(const char *filename);
