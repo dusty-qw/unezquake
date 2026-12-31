@@ -1316,7 +1316,7 @@ void CL_ParsePacketEntities (qbool delta)
 		newnum = word & 511;
 	
 		#ifdef PROTOCOL_VERSION_FTE
-		if (word & U_MOREBITS && (cls.fteprotocolextensions & FTE_PEXT_ENTITYDBL))
+		if ((word & U_MOREBITS) && (cls.fteprotocolextensions & (FTE_PEXT_ENTITYDBL | FTE_PEXT_ENTITYDBL2)))
 		{
 			// Fte extensions for huge entity counts
 			int oldpos = msg_readcount;
@@ -1337,7 +1337,10 @@ void CL_ParsePacketEntities (qbool delta)
 				#endif // FTE_PEXT_ENTITYDBL2
 			}
 
-			msg_readcount = oldpos; // undo the read...
+			// CL_ParseDelta reads the header again. Removals end here.
+			if (!(word & U_REMOVE)) {
+				msg_readcount = oldpos;
+			}
 		}
 		#endif // PROTOCOL_VERSION_FTE
 
@@ -1370,14 +1373,6 @@ void CL_ParsePacketEntities (qbool delta)
 
 			if (word & U_REMOVE) 
 			{
-				#ifdef PROTOCOL_VERSION_FTE
-				if (word & U_MOREBITS && (cls.fteprotocolextensions & FTE_PEXT_ENTITYDBL))
-				{
-					if (MSG_ReadByte() & U_FTE_EVENMORE)
-						MSG_ReadByte();
-				}
-				#endif // PROTOCOL_VERSION_FTE
-
 				if (full) 
 				{
 					Com_Printf ("WARNING: U_REMOVE on full update\n");
@@ -1409,13 +1404,6 @@ void CL_ParsePacketEntities (qbool delta)
 			
 			if (word & U_REMOVE) 
 			{
-				#ifdef PROTOCOL_VERSION_FTE
-				if (word & U_MOREBITS && (cls.fteprotocolextensions & FTE_PEXT_ENTITYDBL))
-				{
-					if (MSG_ReadByte() & U_FTE_EVENMORE)
-						MSG_ReadByte();
-				}
-				#endif // PROTOCOL_VERSION_FTE
 				oldindex++;
 				continue;
 			}
