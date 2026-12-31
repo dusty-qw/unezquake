@@ -1472,7 +1472,6 @@ void CL_Disconnect (void)
 	memset(&cls.netchan, 0, sizeof(cls.netchan));
 	memset(&cls.server_adr, 0, sizeof(cls.server_adr));
 	cls.state = ca_disconnected;
-	cls.fteprotocolextensions = cls.fteprotocolextensions2 = cls.mvdprotocolextensions1 = 0;
 	connect_time = 0;
 
 	Cam_Reset();
@@ -1513,7 +1512,10 @@ void CL_Disconnect (void)
 	// well, we need free qtv users before new connection
 	QTV_FreeUserList();
 
+	// CSQC_Shutdown still needs the negotiated RD flag to resolve
+	// external brush hulls through negative model indices.
 	CSQC_Client_Disconnect();
+	cls.fteprotocolextensions = cls.fteprotocolextensions2 = cls.mvdprotocolextensions1 = 0;
 
 	Cvar_ForceSet(&host_mapname, ""); // Notice mapname not valid yet
 }

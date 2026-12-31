@@ -74,6 +74,7 @@ typedef struct {
 
 static pscript_traceent_t traceents[MAX_PHYSENTS];
 static int numtraceents;
+static qbool traceents_dirty;
 
 typedef struct {
 	pscript_type_t *ptype;
@@ -184,8 +185,8 @@ pscript_type_t *PScript_InwaterType(pscript_type_t *ptype, vec3_t org)
 	return ptype;
 }
 
-// Resolve again at trace time: a packet may replace a model or remove a solid
-// before its temp entities run and before the brush list is rebuilt.
+// Resolve the current slot at trace time. Only RD identifies an external
+// brush as solid, and negative skins can mark non-blocking volumes.
 static cmodel_t *PScript_EntityClipModel(int number, int modelindex)
 {
 	const rd_client_entity_t *rd = NULL;
@@ -207,8 +208,14 @@ static cmodel_t *PScript_EntityClipModel(int number, int modelindex)
 	return model;
 }
 
-// Rebuilds the brush entities PScript_TraceLine tests from the latest packet
-// entities, as CL_SetSolidEntities does for prediction. Once per host frame.
+// A temp entity can trace immediately after an RD update, before the next
+// particle frame. Refresh origins and membership together on the first trace.
+void PScript_InvalidateTraceEntities(void)
+{
+	traceents_dirty = true;
+}
+
+// Rebuild from the latest packet entities, as CL_SetSolidEntities does.
 void PScript_RebuildTraceEntities(void)
 {
 	packet_entities_t *pak;
@@ -216,6 +223,7 @@ void PScript_RebuildTraceEntities(void)
 	int i, count, number, modelindex;
 	qbool rd;
 
+	traceents_dirty = false;
 	numtraceents = 0;
 	if (cls.state < ca_onserver || !cl.clipmodels[1]) {
 		return;
@@ -298,6 +306,9 @@ float PScript_TraceLine(vec3_t start, vec3_t end, vec3_t impact, vec3_t normal, 
 		return 1;
 	}
 
+	if (traceents_dirty) {
+		PScript_RebuildTraceEntities();
+	}
 	PScript_TraceHull(&cl.clipmodels[1]->hulls[0], vec3_origin, start, end, &fraction, impact, normal);
 
 	for (j = 0; j < 3; j++) {
@@ -734,15 +745,13 @@ static void PScript_AddDecals(void *vctx, vec3_t *points, size_t numtris)
 // Spawns a decal of ptype clipped to the surfaces around center, size units
 // across, at most PSCRIPT_MAX_DECALSIZE. normal points out of the surface;
 // randomslot picks a random atlas slot. entnum is the brush entity
-// PScript_TraceLine found the surface on, 0 for the world: the decal is
-// clipped to the entity's model and moves with it, or to the world when the
-// entity has gone since.
+// PScript_TraceLine hit, or 0 for the world. Entity decals move with the model.
 void PScript_SpawnClippedDecal(pscript_type_t *ptype, vec3_t center, vec3_t normal, float size, qbool randomslot, int entnum)
 {
 	static const vec3_t seed = { 0.5f, 0.5f, 0.5f };
 	static const vec3_t altseed = { 0.5f, 0.5f, 0.431f };
 	pscript_decalctx_t ctx;
-	model_t *mod = NULL;
+	model_t *mod;
 	vec3_t origin;
 
 	if (!(size > 0) || !pscript_free_decals) {
@@ -751,15 +760,16 @@ void PScript_SpawnClippedDecal(pscript_type_t *ptype, vec3_t center, vec3_t norm
 	size = min(size, PSCRIPT_MAX_DECALSIZE);
 
 	ctx.ptype = ptype;
-	ctx.entity = 0;
+	ctx.entity = entnum;
 	ctx.modelindex = 0;
 	if (entnum) {
 		mod = PScript_TraceEntityModel(entnum, origin, &ctx.modelindex);
-	}
-	if (mod) {
-		// Entities are traced unrotated, so only the centre moves to their
-		// space.
-		ctx.entity = entnum;
+		// An MD3 replacement can have a BSP hull but no brush surfaces.
+		// Projecting onto the world would leave a mark behind the entity.
+		if (!mod) {
+			return;
+		}
+		// Entities are traced unrotated, so only the centre moves to their space.
 		VectorSubtract(center, origin, ctx.center);
 	}
 	else {
