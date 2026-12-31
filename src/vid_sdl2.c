@@ -1261,6 +1261,11 @@ static void HandleEvents(void)
 		density = 1;
 
 	while (SDL_PollEvent(&event)) {
+		/* Browser completions belong to this process, even in inactive sessions. */
+		if (event.type >= SDL_EVENT_USER) {
+			SB_BackendCompletionEvent(event.type);
+			continue;
+		}
 		/* Discard events for windows retired by a video restart. */
 		if ((event.type >= SDL_EVENT_WINDOW_FIRST && event.type <= SDL_EVENT_WINDOW_LAST) &&
 			event.window.windowID != SDL_GetWindowID(sdl_window))
@@ -1332,10 +1337,6 @@ static void HandleEvents(void)
 			CL_SessionDropFile(event.drop.data);
 			break;
 		}
-		default:
-			if (event.type >= SDL_EVENT_USER)
-				SB_BackendCompletionEvent(event.type);
-			break;
 		}
 	}
 
