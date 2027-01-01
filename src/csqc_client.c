@@ -8713,6 +8713,38 @@ static void CSQC_Client_AddSolidBrushes(pr1vm_t *vm, int skipslot)
 	}
 }
 
+static int s_packet_solids;	// how many of the solids are not the module's
+
+// After CL_SetSolidEntities: what the module moves itself is not in the packet, and the
+// engine's prediction would have a player who stands on it fall through it. Called again
+// before the players are linked, as the module moves them every frame.
+void CSQC_Client_SetSolidEntities(qbool parsed)
+{
+	if (parsed) {
+		s_packet_solids = pmove.numphysent;
+	}
+	if (s_csqc.loaded && s_csqc.inited && !s_csqc.errored && s_packet_solids) {
+		pmove.numphysent = s_packet_solids;
+		CSQC_Client_AddSolidBrushes(&s_csqc.vm, 0);
+	}
+}
+
+// Whether a player there stands on a brush the module moves, give or take a step: it has
+// moved on since the packet that has them there. Before any player is made solid.
+qbool CSQC_Client_OnSolidBrush(vec3_t origin)
+{
+	vec3_t above, below;
+
+	if (!s_csqc.loaded || !s_csqc.inited || s_csqc.errored || pmove.numphysent <= s_packet_solids) {
+		return false;
+	}
+	VectorCopy(origin, above);
+	VectorCopy(origin, below);
+	above[2] += 18;
+	below[2] -= 18;
+	return PM_PlayerTrace(above, below).e.entnum >= s_packet_solids;
+}
+
 void CSQC_Client_RunPlayerPhysics(int entnum)
 {
 	extern vec3_t player_mins, player_maxs;

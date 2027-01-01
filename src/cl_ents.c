@@ -3198,8 +3198,8 @@ static void CL_PlayerOrigin(int j, player_state_t *state, double playertime, vec
 		for (k = 0; k < 3; k++)
 			speed += fabs(state->velocity[k]);
 
-		// Normal scaling (linear)
-		if (speed < scale_threshold) {
+		// Normal scaling (linear). A lift takes along who stands still on it.
+		if (speed < scale_threshold && !CSQC_Client_OnSolidBrush(state->origin)) {
 			scale = speed / scale_threshold;
 			msec = (int)(msec * scale);
 		}
@@ -3860,6 +3860,7 @@ static void CL_LinkEntityList(void)
 		NQD_LinkEntities();
 	}
 	else {
+		CSQC_Client_SetSolidEntities(false);
 		CSQC_Client_DeltaLink();
 		CL_LinkPlayers();
 		CL_LinkPacketEntities();
