@@ -3030,6 +3030,7 @@ void CL_Frame(double time)
 #ifdef FTE_PEXT_CSQC
 	CL_EZCSQC_PrepareParticleFrame();
 #endif
+	R_BrushModelBuffersFrame();
 	R_AliasModelBuffersFrame();
 
 	R_ParticleFrame();

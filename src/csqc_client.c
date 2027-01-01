@@ -2534,6 +2534,9 @@ int CSQC_Client_ModelIndex(const char *name)
 	if (m && CSQC_Client_KnownWireModel(name)) {
 		CL_PrecacheModelCollision(idx);
 	}
+	if (cl.worldmodel) {
+		R_BrushModelListedLate(m);
+	}
 	return idx;
 }
 
@@ -2648,6 +2651,9 @@ void CSQC_Client_ModelDownloadFinished(const char *downloadname)
 		if (CSQC_Client_KnownWireModel(raw) && !CSQC_Client_ServerModelIndex(raw)) {
 			CL_PrecacheModelCollision(-(i + 1));
 		}
+		if (cl.worldmodel) {
+			R_BrushModelListedLate(s_models[i]);
+		}
 	}
 
 	// Server precache (#77 / svc_precache): refill cl.model_precache for a matching
@@ -2660,6 +2666,7 @@ void CSQC_Client_ModelDownloadFinished(const char *downloadname)
 			cl.model_precache[i] = Mod_ForNameTolerant(cl.model_name[i], false);
 			CL_PrecacheModelCollision(i);
 			if (cl.worldmodel) {
+				R_BrushModelListedLate(cl.model_precache[i]);
 				R_AliasModelListedLate(cl.model_precache[i]);
 			}
 		}
@@ -7663,8 +7670,9 @@ void CSQC_Client_Precache(int ptype, int pidx, const char *name)
 				&& !strcasecmp(COM_FileExtension(name), "bsp")) {
 				CSQC_Client_RequestDownload(name);
 			}
-			// Once the map is loaded, its alias model buffers were built without it
+			// The map buffers were built before this model was listed.
 			if (cl.worldmodel) {
+				R_BrushModelListedLate(m);
 				R_AliasModelListedLate(m);
 			}
 		}
